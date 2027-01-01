@@ -437,6 +437,13 @@ page=$(run --do "click Away" --do "click Tell" "$base/app/records.html" || true)
 has "app: an origin that was not named is not gone to" "not an origin that was named" "$page"
 has "app: which fails the step that led there" "step 1 could not be done" "$page"
 hasnt "app: and no further step is taken" "step 2" "$page"
+page=$(run --do "open ./records.html" "$base/app/records.html")
+has "app: the page that one is on is loaded again when opened" "visit 2;" "$page"
+has "app: a box to type in is named in the text" "[text box Remark:" "$page"
+page=$(run --do "fill Count=2.5" --do "click Count it" "$base/app/records.html" || true)
+has "app: a number between the steps is not sent" '"Count" is not in steps of 1' "$page"
+page=$(run --do "click Check by script" "$base/app/records.html" || true)
+has "app: what the page itself finds missing is told of" '"Needed" is required' "$page"
 printf 'scry-session 1\n' > "$site/kept.txt"
 refused "app: a session file is not uploaded" "session file" \
   --allow-private --do "upload Attachment=$site/kept.txt" "$base/app/edit.html"

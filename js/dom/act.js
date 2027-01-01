@@ -106,6 +106,12 @@ const invalid = (c) => {
     if (Number.isNaN(number)) return 'is not a number';
     if (min !== null && number < +min) return `is less than ${min}`;
     if (max !== null && number > +max) return `is more than ${max}`;
+    // As in browsers, a number with no step is a whole one, counted from the least or the first value.
+    const step = c.getAttribute('step') ?? '1';
+    if (c.type === 'number' && step !== 'any' && +step > 0) {
+      const off = (number - +(min ?? c.getAttribute('value') ?? 0)) / +step;
+      if (Math.abs(off - Math.round(off)) > Math.max(1e-7, Math.abs(off) * 1e-12)) return `is not in steps of ${step}`;
+    }
   }
   return '';
 };
@@ -174,15 +180,24 @@ function send(form, submitter) {
 
 /** Why a form that was to be sent was not, or nothing. */
 let blocked = '';
+const faults = (fields) => fields.map((c) => [c, invalid(c)]).filter(([, why]) => why);
+const told = (wrong) => wrong.map(([c, why]) => `"${nameOf(c)}" ${why}`).join(', ');
+// A script that asks for the fields to be shown as wrong sends nothing, and a person would see why.
+const showFaults = (fields) => {
+  const wrong = faults(fields);
+  for (const [c] of wrong) fire(c, 'invalid', { bubbles: false });
+  if (wrong.length) blocked = `the page says that the form is not complete: ${told(wrong)}`;
+  return !wrong.length;
+};
 // A step's own click: what it does then waits for the jobs that its listeners queued, as in a browser,
 // where React has redrawn by the time the form is sent.
 let byStep = false;
 function requestSubmit(form, submitter, later) {
   if (!form.hasAttribute('novalidate') && !submitter?.hasAttribute('formnovalidate')) {
-    const wrong = controls(form).map((c) => [c, invalid(c)]).filter(([, why]) => why);
+    const wrong = faults(controls(form));
     if (wrong.length) {
       for (const [c] of wrong) fire(c, 'invalid', { bubbles: false });
-      blocked = `the form was not sent: ${wrong.map(([c, why]) => `"${nameOf(c)}" ${why}`).join(', ')}`;
+      blocked = `the form was not sent: ${told(wrong)}`;
       return;
     }
   }
@@ -319,7 +334,8 @@ export function install(window, hooks) {
     property(kind, 'name', function () { return this.getAttribute('name') ?? ''; }, function (v) { this.setAttribute('name', v); });
     property(kind, 'validationMessage', function () { return invalid(this); });
     property(kind, 'validity', function () { return { valid: !invalid(this), valueMissing: missingValue(this), customError: false }; });
-    kind.prototype.checkValidity = kind.prototype.reportValidity = function () { const ok = !invalid(this); if (!ok) fire(this, 'invalid', { bubbles: false }); return ok; };
+    kind.prototype.checkValidity = function () { const ok = !invalid(this); if (!ok) fire(this, 'invalid', { bubbles: false }); return ok; };
+    kind.prototype.reportValidity = function () { return showFaults([this]); };
     kind.prototype.setCustomValidity = () => {};
   }
   property(Label, 'htmlFor', function () { return this.getAttribute('for') ?? ''; }, function (v) { this.setAttribute('for', v); });
@@ -337,7 +353,8 @@ export function install(window, hooks) {
     flag(Form, 'noValidate');
     Form.prototype.submit = function () { send(this); };
     Form.prototype.requestSubmit = function (submitter) { requestSubmit(this, submitter); };
-    Form.prototype.checkValidity = Form.prototype.reportValidity = function () { return controls(this).every((c) => !invalid(c)); };
+    Form.prototype.checkValidity = function () { return controls(this).every((c) => !invalid(c)); };
+    Form.prototype.reportValidity = function () { return showFaults(controls(this)); };
     Form.prototype.reset = function () {
       if (fire(this, 'reset').defaultPrevented) return;
       for (const c of controls(this)) { typed.delete(c); chosen.delete(c); ticked.delete(c); }
@@ -480,6 +497,9 @@ function locate(target, selector, names, mayHide) {
   }
   return undefined;
 }
+
+/** What a box to type in is called, for who reads the page. */
+export const boxName = (e) => clean(fieldNames(e).find((n) => clean(n)) || '').slice(0, 60);
 
 const listed = (selector) => [...new Set(all(selector).filter(visible).map(nameOf))].slice(0, 25).map((n) => `"${n}"`).join(', ') || 'none';
 

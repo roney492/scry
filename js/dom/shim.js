@@ -510,7 +510,9 @@ function matchMedia(query) {
 
 function go(target, again) {
   const next = new URL(String(target), pageURL.href);
-  if (!again && next.origin === pageURL.origin && next.pathname === pageURL.pathname && next.search === pageURL.search) {
+  // As in browsers, an app stays in its page only on the way to a #part of it: the same address without one
+  // is loaded again. Without an app nothing is loaded again anyway.
+  if (!again && (!app || next.href.includes('#')) && next.origin === pageURL.origin && next.pathname === pageURL.pathname && next.search === pageURL.search) {
     if (next.hash !== pageURL.hash) {
       past.splice(++here, Infinity, { state: null, url: next });
       tasks.push(() => { g.dispatchEvent(new g.PopStateEvent('popstate', { state: null })); g.dispatchEvent(new g.Event('hashchange')); });
@@ -575,7 +577,7 @@ g.__load = (url, html, used, cookie, stored) => {
     get href() { return pageURL.href; }, set href(v) { go(v); },
     get protocol() { return pageURL.protocol; }, get host() { return pageURL.host; }, get hostname() { return pageURL.hostname; },
     get port() { return pageURL.port; }, get origin() { return pageURL.origin; }, get pathname() { return pageURL.pathname; }, set pathname(v) { go(v); },
-    get search() { return pageURL.search; }, set search(v) { go(pageURL.pathname + v); }, get hash() { return pageURL.hash; }, set hash(v) { const u = new URL(pageURL.href); u.hash = v; go(u.href); },
+    get search() { return pageURL.search; }, set search(v) { go(pageURL.pathname + v); }, get hash() { return pageURL.hash; }, set hash(v) { const u = new URL(pageURL.href); u.hash = v; go(u.href.includes('#') ? u.href : `${u.href}#`); },
     ancestorOrigins: [],
   };
   Object.defineProperty(g, 'location', { configurable: true, get: () => location, set: (v) => go(v) });
@@ -871,7 +873,8 @@ g.__serialize = () => {
     if (empty.has(name)) return;
     if (name === 'textarea') { out.push(`${secret(node) ? '' : esc(node.value)}</textarea>`); return; }
     // With steps to take, who reads must know what can be clicked.
-    const button = app && name === 'button' ? `[button${node.disabled ? ', disabled' : ''}: ` : '';
+    const typed = node.hasAttribute('contenteditable') ? attribute('contenteditable') !== 'false' : attribute('role') === 'textbox';
+    const button = !app ? '' : name === 'button' ? `[button${node.disabled ? ', disabled' : ''}: ` : typed ? `[text box ${esc(act.boxName(node))}: ` : '';
     out.push(button);
     const root = shadows.get(node);
     let kids = root ? root.childNodes : node.childNodes;

@@ -16,8 +16,15 @@
 <button id="tell">Tell</button> <button id="send">Send by script</button>
 <button id="step">Next page</button> <button id="back">Back</button>
 <a id="away">Away</a>
+<form method="post" action="save"><input type="number" name="n" aria-label="Count" value="1"><button>Count it</button></form>
+<form id="needs"><input aria-label="Needed" required></form><button id="ask">Check by script</button>
+<div contenteditable="true" aria-label="Remark"></div>
 <script>
 const say = (text) => { document.getElementById('said').textContent += `${text}; `; };
+const visit = 1 + Number(sessionStorage.getItem('visit') || 0);
+sessionStorage.setItem('visit', visit);
+say(`visit ${visit}`);
+document.getElementById('ask').addEventListener('click', () => document.getElementById('needs').reportValidity());
 // As a framework does: one listener high up, which asks where the event came from and where it is heard.
 document.addEventListener('click', (e) => { if (e.target.textContent === 'Delete') say(`delete ${e.target.closest('tr').cells?.[0]?.textContent || e.target.closest('tr').querySelector('td').textContent}`); if (e.target.textContent === 'Cancel') say('cancel'); });
 window.addEventListener('click', (e) => { if (e.target.id === 'tell') say('window'); }, true);
