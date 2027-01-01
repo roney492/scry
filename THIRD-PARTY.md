@@ -4,8 +4,9 @@ The release binary, `scry-x86_64-linux`, has the software below compiled into it
 the Apache License 2.0 (see `LICENSE`). The C library and `libgcc` are loaded from your system and are
 not part of the binary.
 
-The Windows program, `scry-x86_64-windows.exe`, has the same Rust crates and Rust's standard library in it,
-and nothing of Rattle's or of the script engine. It alone has schannel. Microsoft's C runtime is linked in.
+The Windows program, `scry-x86_64-windows.exe`, has the same Rust crates, Rust's standard library and the
+script engine in it, and nothing of Rattle's. It alone has schannel and windows-sys. Microsoft's C runtime is
+linked in.
 
 ## Rust crates
 
@@ -24,10 +25,11 @@ and nothing of Rattle's or of the script engine. It alone has schannel. Microsof
 | libc | 0.2.192 | MIT OR Apache-2.0, used under MIT |
 | cfg-if | 1.0.5 | MIT OR Apache-2.0, used under MIT |
 | schannel (Windows only) | 0.1.31 | MIT |
+| windows-sys, with windows-targets (Windows only) | 0.52.0 | MIT OR Apache-2.0, used under MIT |
 
 ## The script engine, for `--js`
 
-Only the Linux program has these. Its Rust crates, next to those above:
+Its Rust crates, next to those above (libc is in the Linux program only):
 
 | Crate | Version | Licence |
 |---|---|---|
@@ -841,6 +843,32 @@ Permission is hereby granted, free of charge, to any person obtaining a copy of 
 The above copyright notice and this permission notice shall be included in all copies or substantial portions of the Software.
 
 THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY, FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM, OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
+````
+
+### windows-sys 0.52.0 and windows-targets: license-mit
+
+````text
+    MIT License
+
+    Copyright (c) Microsoft Corporation.
+
+    Permission is hereby granted, free of charge, to any person obtaining a copy
+    of this software and associated documentation files (the "Software"), to deal
+    in the Software without restriction, including without limitation the rights
+    to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+    copies of the Software, and to permit persons to whom the Software is
+    furnished to do so, subject to the following conditions:
+
+    The above copyright notice and this permission notice shall be included in all
+    copies or substantial portions of the Software.
+
+    THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+    IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+    FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+    AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+    LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+    OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
+    SOFTWARE
 ````
 
 ## Texts: the script engine

@@ -5,13 +5,13 @@
   <a href="LICENSE"><img src="https://img.shields.io/badge/licence-Apache_2.0-58a6ff" alt="Licence: Apache 2.0"></a>
   <img src="https://img.shields.io/badge/written_in-Rattle-a371f7" alt="Written in Rattle">
   <img src="https://img.shields.io/badge/Claude_Code-plugin-d97757" alt="Claude Code plugin">
-  <img src="https://img.shields.io/badge/JavaScript-with_----js,_on_Linux-8b949e" alt="JavaScript runs with --js, on Linux">
+  <img src="https://img.shields.io/badge/JavaScript-with_----js-8b949e" alt="JavaScript runs with --js, on Linux and Windows">
 </p>
 
 **Scry** is a headless browser for AI agents. Give it a URL and it prints the page as compact text with numbered links. It starts no JavaScript engine unless you ask for one with `--js`; the goal is to load pages faster and use less memory than [Obscura](https://github.com/h4ckf0r0day/obscura) on pages that need none.
 
 > [!IMPORTANT]
-> **Version 0.3.3** reads one page per call, on x86_64 Linux and Windows. With `--js` it runs a page's JavaScript, on Linux and WSL 2 only. It cannot click, fill forms or log in.
+> **Version 0.3.3** reads one page per call, on x86_64 Linux and Windows. With `--js` it runs a page's JavaScript, on Linux and WSL 2 only. It cannot click, fill forms or log in. The source here can, and runs scripts on native Windows too ([using an app](#using-an-app-steps-a-session-files)); that is not in a release yet.
 
 ## 🚀 Getting started with Claude Code
 
@@ -83,10 +83,11 @@ bazel-bin/scry https://example.com/
 Usage (flags go before the URL; nothing may follow it):
 
 ```text
-scry [--js] [--allow-private] [--links] [--meta] [--from N] [--max N] [--find TEXT] [--fail] [--expect TEXT] [--ca-file PEM] http[s]://host[:port]/path
+scry [--js] [--do STEP]... [--session FILE] [--allow ORIGIN]... [--allow-private] [--insecure] [--links] [--log] [--meta]
+     [--from N] [--max N] [--find TEXT] [--fail] [--expect TEXT] [--download DIR] [--save FILE] [--ca-file PEM] http[s]://host[:port]/path
 ```
 
-`--js` runs the page's scripts first ([below](#pages-written-by-javascript)), `--links` lists the URLs behind the link numbers shown, `--from N` reads on from N characters into the page, `--max N` prints up to N characters in one call (100 to 20,000; 4,000 by default) as long as they fit in 21,000 bytes, `--find TEXT` jumps to where the page says TEXT, `--meta` shows what the page says about itself in place of its text, `--fail` and `--expect TEXT` set the exit status ([below](#in-test-scripts)), `--ca-file PEM` also trusts a private certificate authority (without the flag, the environment variable `SCRY_CA_FILE` can name the file), and `--allow-private` permits private, local and neighbouring addresses. A URL that ends in `#name` starts at that part of the page. A link is marked `{#1}` in the text, and a table cell with no text prints as `(blank)` when text follows it in its row.
+`--js` runs the page's scripts first ([below](#pages-written-by-javascript)), `--do`, `--session`, `--allow`, `--insecure`, `--log`, `--download` and `--save` are for [using an app](#using-an-app-steps-a-session-files), `--links` lists the URLs behind the link numbers shown, `--from N` reads on from N characters into the page, `--max N` prints up to N characters in one call (100 to 20,000; 4,000 by default) as long as they fit in 21,000 bytes, `--find TEXT` jumps to where the page says TEXT, `--meta` shows what the page says about itself in place of its text, `--fail` and `--expect TEXT` set the exit status ([below](#in-test-scripts)), `--ca-file PEM` also trusts a private certificate authority (without the flag, the environment variable `SCRY_CA_FILE` can name the file), and `--allow-private` permits private, local and neighbouring addresses. A URL that ends in `#name` starts at that part of the page. A link is marked `{#1}` in the text, and a table cell with no text prints as `(blank)` when text follows it in its row.
 
 **On a long page the first call leaves the menus out**, so that it starts with the article: every `<nav>`, a list of more than ten links in a `<header>`, and what comes before `<main>`, but for the title. The first line says so, for example `· 6210 characters of menus and page header left out; --from 0 shows them`. That holds only for a page that does not fit in one call and has other text to show, and only without `--from`, `--find` and `#name`. `--find` looks in the menus too.
 
@@ -110,7 +111,7 @@ scry --meta --expect '"price": "9.50"' 'https://shop.example/plums'   # in the s
 
 ### Pages written by JavaScript
 
-`--js` runs a page's scripts and prints what they made of it. It works on Linux and in WSL 2; the native Windows program says that it is not supported.
+`--js` runs a page's scripts and prints what they made of it.
 
 ```text
 $ scry --js https://quotes.toscrape.com/js/
@@ -122,13 +123,45 @@ Quotes to Scrape
 
 **The first line says what became of the scripts, and what may be missing**, for example `js: run, but parts of the page may be missing: 2 requests not sent, as scry sends only GET; 1 script error`. If they fail altogether, or leave the page with hardly any text, you get the page without them, and that is said too. It cannot notice everything: a page that finds out for itself that something is lacking, and shows less, looks complete.
 
-- **Only GET is sent.** A page that asks for its data with POST, as many searches and most GraphQL apps do, stays incomplete. Headers that scripts set, such as a login token, are left out.
-- **No layout and no CSS.** What a style sheet hides is printed. Drawings, frames, background workers and live connections are left out, and nothing is clicked or scrolled.
+- **Only GET is sent** by `--js` alone. A page that asks for its data with POST, as many searches and most GraphQL apps do, stays incomplete, and headers that scripts set, such as a login token, are left out. With `--do` or `--session` [both are sent](#using-an-app-steps-a-session-files).
+- **No layout and no CSS.** What a style sheet hides is printed. Drawings, frames, background workers and live connections are left out, and nothing is scrolled.
 - **With an app of your own,** `--js --allow-private http://localhost:3000/` lets the page reach that very scheme, host and port, and no other private address. An app whose API is on another port does not work.
 - **Dates and numbers** that a script formats come out in American English and UTC.
 - **Limits:** 20 seconds for all scripts, 300 requests, 32 MiB of replies, 512 MiB of memory. Timers do not have to be waited for, up to 10 seconds of them.
 
 What this means for safety is [below](#%EF%B8%8F-safety).
+
+### Using an app: steps, a session, files
+
+`--do STEP` acts on the page, one step per flag, in order. `--session FILE` keeps cookies and what the page stores, so the next call is still signed in. Both run the page's scripts and let the app work: it may send POST and other requests, headers of its own and cookies.
+
+```sh
+export SCRY_PASSWORD='...'   # so that it is not on the command line
+scry --allow-private --session ~/orders.session \
+  --do 'fill Email=dana@example.com' --do 'fill Password=env:SCRY_PASSWORD' --do 'click Sign in' \
+  --do 'fill Code=123456' --do 'click Verify' http://localhost:3000/login
+scry --allow-private --session ~/orders.session --do 'fill Status=Late' --do 'click A-1002 >> Approve' http://localhost:3000/orders
+```
+
+| Step | What it does |
+|---|---|
+| `click TEXT` | Clicks the button, link, box or anything else that says TEXT |
+| `fill FIELD=VALUE` | Types into a field or rich text, or picks from a list. A code goes into its one-digit boxes |
+| `press KEY` | Presses `Enter`, `Escape` or another key where the last step was |
+| `upload FIELD=PATH` | Chooses a file, up to 16 MiB |
+| `open URL` | Goes to another page, as a link would |
+| `wait TEXT` | Waits until the page says TEXT |
+
+A FIELD or TEXT is what a person sees (label, button text, placeholder), its `name` or `id`, or a CSS selector. `Delete[2]` is the second one, and `INV-7 >> Delete` is the one next to INV-7. A `VALUE` of `env:SCRY_NAME` is read from that variable. Each step is reported as done or not, with what failed behind it, such as `(but POST /api/save → 500)`. After one that could not be done, no other is taken, and Scry exits with 1.
+
+- `--log` adds the requests and the console: what a developer would look for in a browser's tools.
+- `--download DIR` saves the files that the app hands out, as `scry-<name>`. It never writes over one.
+- `--save FILE` writes the page as it is at the end, as HTML to open in a browser and look at. It is a copy, not a window: nothing in it runs, and passwords are not in it.
+- `--insecure` takes a certificate that does not hold, such as an expired one on a portal of your own. Only at a private address, and the first line says `certificate not checked`. Whoever can take over that address then gets what is sent, the session's cookies too.
+
+**The app is only where you point it.** Anything but a plain GET, and cookies, go only from and to the origin that you typed, and those of `--allow` (one flag each: `--allow https://login.example.com`). A page of any other origin is not gone to, and a redirect from the typed address to another site gets no step. `--allow` opens a private address only when the typed page is on one itself. A `confirm()` that a step leads to is accepted; one that a page asks by itself is not.
+
+**Not there:** no layout or CSS, so nothing is dragged, hovered by position or drawn on; no frames, workers or WebSockets; no passkeys or CAPTCHAs; a PDF is saved, not rendered. One call takes up to 90 seconds and 12 pages.
 
 ## 🪟 On Windows
 
@@ -140,6 +173,8 @@ What this means for safety is [below](#%EF%B8%8F-safety).
 | Native Windows | **None.** |
 
 **The native Windows program is not proof-checked.** Rattle only makes programs for Linux. `rustc` compiles this one from the same source files, so it has Rust's own checks and not Rattle's proof. It passes the same tests, on Windows Server 2025, and prints the same bytes. It has also been tried on a Windows 11 PC.
+
+**`--js` on Windows** has a jail of its own: the engine runs as an [AppContainer](js/src/windows.rs) with no capabilities, which has no network and none of your files, in a job that lets it start no process, and it gives up runnable memory, unsigned libraries and the window system before it reads the page. It is not the Linux jail: Windows' own files and some of its registry stay readable, and the network block is Windows' firewall's work.
 
 **In PowerShell**, start it with the plugin's `bin/scry.ps1`, not directly: Windows PowerShell 5.1 garbles letters such as `é` and `あ` when it captures what the program itself prints. In cmd and Git Bash the program can be run as it is.
 
@@ -157,8 +192,10 @@ The plugin runs your build, in Git Bash and in PowerShell, if the environment va
 | ✅ Works today | 🔜 Not yet |
 |---|---|
 | HTTP and HTTPS ([rustls](https://github.com/rustls/rustls), Mozilla's root certificates built in, and those that the system trusts) | JavaScript on native Windows |
-| JavaScript with `--js`, on Linux and WSL 2: only GET is sent | Clicking and forms |
-| Redirects and chunked replies | Cookies and logins |
+| JavaScript with `--js`, on Linux and Windows | Layout and CSS |
+| Clicking, forms, uploads and downloads with `--do` | A window to watch |
+| Cookies and sign-ins with `--session` | Frames, workers, WebSockets |
+| Redirects and chunked replies | Passkeys |
 | Readable text with numbered links, and form fields to read | Compressed replies |
 | Long pages in parts, from a number, a `#name` or a phrase | Character sets other than UTF-8 |
 | Page text fenced as untrusted, with a random mark | A real HTML parser without `--js` |
@@ -204,7 +241,7 @@ Public pages, median time to print the page's text. agent-browser is shown with 
 
 - Without `--js`, Scry was faster than Obscura, which runs the scripts, on every page that it could read. A warm agent-browser was faster on three.
 - With `--js`, Obscura was faster on every page but MDN, about 3 to 5 times on Wikipedia, react.dev and GitHub.
-- Scry cannot click, fill in forms, log in or keep cookies. The other two can.
+- The Scry that was measured could not click, fill in forms, log in or keep cookies. The other two could. It [can now](#using-an-app-steps-a-session-files); these times were not measured again.
 
 Measured on 2026-12-30: Obscura with `fetch --dump text`, agent-browser with Chrome 159 and `open` then `get text body`. x86_64 Linux with 12 CPUs, not reserved for this, on a network that inspects HTTPS; 3 runs a page. Scry and Obscura ran in one container, a new process a call, timed by the wall clock, with peak memory from GNU `time`. agent-browser ran on the host, so compare its times only roughly; its memory is the proportional set size of its whole process tree after the load. A Scry call prints the first 4,000 characters, the others the whole page. The script that made these figures is not in this repository.
 
@@ -215,11 +252,12 @@ Measured on 2026-12-30: Obscura with `fetch --dump text`, agent-browser with Chr
 - **How it knows a neighbour, on Linux:** by the kernel's routes. A neighbour is any address in a network that this machine is attached to with no gateway in between, any that shares the first 64 bits of its IPv6 address, and any that a VPN for only some networks leads to without a gateway. So a public site in your server's own network needs `--allow-private`. If the routes cannot be read, every address is refused.
 - **Not covered:** a public-looking address that is reached the way the internet is. That is a network of yours behind a gateway, or behind a VPN that takes all your traffic; what your router forwards from its public address (NAT); inside WSL 2, the Windows machine around it and that machine's neighbours; and IPv4 routes outside the main routing table (policy routing).
 - **The native Windows program covers less.** It cannot read the routes. It refuses only the neighbours whose address starts like the one that Windows would call them from: the first 24 bits in IPv4, 64 in IPv6. Any other public-looking neighbour is read like a public page.
-- **`--js` runs a stranger's code.** The engine is in a process of its own, which locks itself in before it reads the page: it has no network, no files, no other processes and no new privileges (seccomp, with some 20 system calls left), and limits on time and memory. If the jail cannot be set up, no script runs. It asks Scry for each URL. Scry checks and fetches them itself, refuses the same addresses as always, also after a redirect or if a name changes where it leads, and tells the page nothing about why. It fetches the scripts that a page names a little before their turn, up to six at once. It keeps connections open for the next request, but only to the same scheme, host, port and address, and it looks the name up and checks the address again for each request. Only the app that you opened with `--allow-private` stays at the address that it had.
+- **`--js` runs a stranger's code.** The engine is in a process of its own, which locks itself in before it reads the page. On Linux it has no network, no files, no other processes and no new privileges (seccomp, with some 20 system calls left), and limits on time and memory; for Windows see [above](#-on-windows). If the jail cannot be set up, no script runs. It asks Scry for each URL. Scry checks and fetches them itself, refuses the same addresses as always, also after a redirect or if a name changes where it leads, and tells the page nothing about why. It fetches the scripts that a page names a little before their turn, up to six at once. It keeps connections open for the next request, but only to the same scheme, host, port and address, and it looks the name up and checks the address again for each request. Only the app that you opened with `--allow-private` stays at the address that it had.
 - **What scripts can still do:** send what they can read to any public site, in the address of a GET. They can read the page and, with `--allow-private`, whatever that app gives out without a login. Scripts from other companies in the page run too, just as in a browser. So do not use `--js --allow-private` on an app that shows secrets to anyone on your network, unless you trust all of its scripts.
+- **`--do` and `--session` act as you.** What a step sends is sent for real. The app's scripts, those of other companies in it too, see what is filled in and can send it on in the address of a GET, as in a browser. The session file signs its reader in: it is made readable by you alone on Linux, and on Windows has the access of its folder. A hidden file, or one in a hidden folder, is not uploaded.
 - **Certificates** are checked for issuer, name and dates, against the built-in roots, those that the system trusts for servers, and any file that `--ca-file` or `SCRY_CA_FILE` names. On Linux the system's are the list that its other programs read, such as `/etc/ssl/certs/ca-certificates.crt`, which only root can change; on Windows they are Windows' own. If a company or a virus scanner has put its own there to inspect HTTPS, it can read and change what Scry gets, as with a browser. Revocation is not checked.
 - **Page text is untrusted.** It is fenced with a random mark the page cannot guess, and its control and invisible characters are dropped. A page cannot fake a link number: its own `{#7}` is printed as `{#7 }`, and what is not HTML has none, as the first line says. Text that a browser would hide is printed too. The fence reduces prompt injection but does not remove it: treat everything inside the fence, and error messages that quote a server, as untrusted.
-- **Limits:** 4 MiB read per reply; about 4,000 characters of text, and as many of links, per call, or 25,000 bytes together with `--max`; five redirects; 30 seconds of network waiting, and a hard stop at 35 that covers slow name lookups.
+- **Limits:** 4 MiB read per reply; about 4,000 characters of text, and as many of links, per call, or 25,000 bytes together with `--max`; five redirects; 30 seconds of network waiting (90 with `--do` or `--session`), and a hard stop 5 seconds later that covers slow name lookups.
 
 Rattle is an unmaintained research preview that has not been security audited. Treat Scry as experimental.
 
