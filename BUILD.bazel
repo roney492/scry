@@ -9,6 +9,8 @@ rattle_binary(
         "scry::js::engine::*",
         "scry_js",
     ],
+    # Its statics run the standard library's AtomicU64::new.
+    const_eval = True,
     # Room on the stack for the certificate checks.
     foreign_stack = 1 << 20,
     rust_deps = [
