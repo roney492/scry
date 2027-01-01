@@ -121,7 +121,43 @@ const random = (array) => {
   bytes.set(host.random(bytes.length));
   return array;
 };
+// SHA-256, which sign-ins with PKCE ask of the browser. Its numbers are the first 32 bits of the fractions of
+// the square and cube roots of the first primes.
+function sha256(data) {
+  const primes = [];
+  for (let n = 2; primes.length < 64; n++) if (primes.every((p) => n % p)) primes.push(n);
+  const fraction = (x) => ((x - Math.floor(x)) * 2 ** 32) | 0;
+  const K = primes.map((p) => fraction(Math.cbrt(p))), H = primes.slice(0, 8).map((p) => fraction(Math.sqrt(p)));
+  const size = ((data.length + 9 + 63) >> 6) << 6;
+  const block = new Uint8Array(size);
+  block.set(data);
+  block[data.length] = 0x80;
+  const view = new DataView(block.buffer);
+  view.setUint32(size - 8, Math.floor(data.length / 2 ** 29));
+  view.setUint32(size - 4, data.length << 3);
+  const w = new Int32Array(64), turn = (x, n) => (x >>> n) | (x << (32 - n));
+  for (let at = 0; at < size; at += 64) {
+    for (let i = 0; i < 64; i++) w[i] = i < 16 ? view.getInt32(at + 4 * i) : w[i - 16] + (turn(w[i - 15], 7) ^ turn(w[i - 15], 18) ^ (w[i - 15] >>> 3)) + w[i - 7] + (turn(w[i - 2], 17) ^ turn(w[i - 2], 19) ^ (w[i - 2] >>> 10));
+    let v = H.slice();
+    for (let i = 0; i < 64; i++) {
+      const [a, b, c, d, e, f, j, h] = v;
+      const one = (h + (turn(e, 6) ^ turn(e, 11) ^ turn(e, 25)) + ((e & f) ^ (~e & j)) + K[i] + w[i]) | 0;
+      const two = (turn(a, 2) ^ turn(a, 13) ^ turn(a, 22)) + ((a & b) ^ (a & c) ^ (b & c));
+      v = [(one + two) | 0, a, b, c, (d + one) | 0, e, f, j];
+    }
+    v.forEach((x, i) => { H[i] = (H[i] + x) | 0; });
+  }
+  const out = new DataView(new ArrayBuffer(32));
+  H.forEach((x, i) => out.setInt32(4 * i, x));
+  return out.buffer;
+}
 define('crypto', {
+  subtle: {
+    digest(algorithm, data) {
+      if (String(algorithm?.name || algorithm).toUpperCase() !== 'SHA-256') return Promise.reject(new g.DOMException('only SHA-256 is here', 'NotSupportedError'));
+      return Promise.resolve(sha256(new Uint8Array(ArrayBuffer.isView(data) ? data.buffer.slice(data.byteOffset, data.byteOffset + data.byteLength) : data)));
+    },
+  },
   getRandomValues: random,
   randomUUID: () => {
     const h = [...random(new Uint8Array(16))].map((b, i) => ((i === 6 ? (b & 15) | 64 : i === 8 ? (b & 63) | 128 : b) + 256).toString(16).slice(1)).join('');
@@ -272,7 +308,6 @@ class Response extends Body {
   constructor(body = null, init = {}) {
     super();
     this._body = body;
-    this.body = null;
     this.status = init.status === undefined ? 200 : init.status;
     this.statusText = init.statusText || '';
     this.headers = new Headers(init.headers);
@@ -282,12 +317,60 @@ class Response extends Body {
     this.bodyUsed = false;
   }
   get ok() { return this.status >= 200 && this.status < 300; }
+  get body() {
+    if (this._body == null && this._bin === undefined) return null;
+    return this._stream ||= new g.ReadableStream({ start: (c) => { c.enqueue(bytesOf(this._bin !== undefined ? this._bin : encodeOf(this._body))); c.close(); } });
+  }
   clone() { return Object.assign(new Response(this._body, this), { _bin: this._bin }); }
   static json(data, init) { return new Response(JSON.stringify(data), { ...init, headers: { 'content-type': 'application/json' } }); }
   static error() { return new Response(null, { status: 0 }); }
 }
 define('Request', Request);
 define('Response', Response);
+// Enough of streams for what reads a response piece by piece, and for frameworks that hand a page its data
+// through one, as Next.js does. Everything is queued at once: nothing holds a source back.
+if (!g.ReadableStream) define('ReadableStream', class ReadableStream {
+  constructor(source = {}) {
+    const queue = [], waiting = [];
+    let closed = false, failed;
+    const serve = () => {
+      while (waiting.length && (queue.length || closed || failed !== undefined)) {
+        const [yes, no] = waiting.shift();
+        if (queue.length) yes({ value: queue.shift(), done: false }); else if (failed !== undefined) no(failed); else yes({ value: undefined, done: true });
+      }
+    };
+    const controller = { desiredSize: 1, enqueue: (chunk) => { queue.push(chunk); serve(); }, close: () => { closed = true; serve(); }, error: (e) => { failed = e; serve(); } };
+    this.locked = false;
+    this._read = () => new Promise((yes, no) => {
+      waiting.push([yes, no]);
+      if (!queue.length && !closed && source.pull) source.pull(controller);
+      serve();
+    });
+    this.cancel = (reason) => { closed = true; queue.length = 0; source.cancel?.(reason); serve(); return Promise.resolve(); };
+    source.start?.(controller);
+  }
+  getReader() {
+    this.locked = true;
+    return { read: this._read, cancel: this.cancel, releaseLock: () => { this.locked = false; } };
+  }
+  tee() {
+    const reader = this.getReader(), ends = [];
+    const out = [0, 1].map(() => new g.ReadableStream({ start: (c) => { ends.push(c); } }));
+    const pump = () => reader.read().then(({ value, done }) => {
+      for (const end of ends) if (done) end.close(); else end.enqueue(value);
+      if (!done) pump();
+    }, (e) => { for (const end of ends) end.error(e); });
+    pump();
+    return out;
+  }
+  async *[Symbol.asyncIterator]() {
+    for (const reader = this.getReader(); ;) {
+      const { value, done } = await reader.read();
+      if (done) return;
+      yield value;
+    }
+  }
+});
 // What the server sets for scripts to read, such as a token against forged requests.
 let jar = '';
 // One request, through Scry. Gives null if it was not made.
@@ -440,6 +523,8 @@ define('MessageChannel', class MessageChannel {
 
 // ---- the page --------------------------------------------------------------------------------------
 let pageURL, document, currentScript = null, writeAfter = null;
+// Where the page has been within itself, and where in that it is.
+let past = [], here = 0;
 // Whether there ever was a <base>, which most pages have not. Looking for one takes a walk through the whole
 // page, and scripts want to know at every address that they read. The parser makes elements here too.
 let based = false;
@@ -473,7 +558,10 @@ function matchMedia(query) {
 function go(target, again) {
   const next = new URL(String(target), pageURL.href);
   if (!again && next.origin === pageURL.origin && next.pathname === pageURL.pathname && next.search === pageURL.search) {
-    if (next.hash !== pageURL.hash) tasks.push(() => g.dispatchEvent(new g.Event('hashchange')));
+    if (next.hash !== pageURL.hash) {
+      past.splice(++here, Infinity, { state: null, url: next });
+      tasks.push(() => { g.dispatchEvent(new g.PopStateEvent('popstate', { state: null })); g.dispatchEvent(new g.Event('hashchange')); });
+    }
     pageURL = next;
     return;
   }
@@ -524,6 +612,9 @@ g.__load = (url, html, used, cookie, stored) => {
   define('addEventListener', (...a) => target.addEventListener(...a));
   define('removeEventListener', (...a) => target.removeEventListener(...a));
   define('dispatchEvent', (e) => { const own = g[`on${e.type}`]; if (typeof own === 'function') guarded(`window on${e.type}`, () => own.call(g, e)); return target.dispatchEvent(e); });
+  // What happens to an element reaches the window too, where some pages listen for all clicks and keys.
+  target._as = g;
+  document._getParent = () => target;
   define('postMessage', (data) => tasks.push(() => { const e = new g.Event('message'); Object.defineProperties(e, { data: { value: data }, origin: { value: pageURL.origin }, source: { value: g } }); g.dispatchEvent(e); }));
 
   const location = {
@@ -590,11 +681,28 @@ g.__load = (url, html, used, cookie, stored) => {
   document.fonts = { ready: Promise.resolve(), load: () => Promise.resolve([]), check: () => true, addEventListener() {}, removeEventListener() {}, add() {} };
   document.startViewTransition = undefined;
 
+  past = [{ state: null, url: pageURL }];
+  here = 0;
+  const entry = (state, u) => ({ state, url: u != null ? new URL(String(u), pageURL.href) : pageURL });
   define('history', {
-    state: null, length: 1, scrollRestoration: 'auto',
-    pushState(state, title, u) { this.state = state; this.length++; if (u != null) pageURL = new URL(String(u), pageURL.href); },
-    replaceState(state, title, u) { this.state = state; if (u != null) pageURL = new URL(String(u), pageURL.href); },
-    back() {}, forward() {}, go() {},
+    scrollRestoration: 'auto',
+    get state() { return past[here].state; },
+    get length() { return past.length; },
+    pushState(state, title, u) { past.splice(++here, Infinity, entry(state, u)); pageURL = past[here].url; },
+    replaceState(state, title, u) { past[here] = entry(state, u); pageURL = past[here].url; },
+    // Within what this page itself put there. The pages before it are not kept.
+    go(by = 0) {
+      if (!by || !past[here + by]) return;
+      tasks.push(() => {
+        if (!past[here + by]) return;
+        const old = pageURL;
+        pageURL = past[here += by].url;
+        g.dispatchEvent(new g.PopStateEvent('popstate', { state: past[here].state }));
+        if (old.hash !== pageURL.hash) g.dispatchEvent(new g.Event('hashchange'));
+      });
+    },
+    back() { this.go(-1); },
+    forward() { this.go(1); },
   });
   define('navigator', { userAgent: 'Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/140.0 Safari/537.36 scry', appVersion: '5.0', vendor: 'Google Inc.', platform: 'Linux x86_64', language: 'en-US', languages: ['en-US', 'en'], onLine: true, cookieEnabled: true, hardwareConcurrency: 1, maxTouchPoints: 0, doNotTrack: '1', webdriver: false, sendBeacon: () => true, clipboard: { writeText: () => Promise.resolve(), readText: () => Promise.resolve('') }, permissions: { query: () => Promise.resolve({ state: 'denied' }) } });
   define('localStorage', storage(kept.local));
@@ -836,11 +944,12 @@ g.__nav = () => {
   return n ? [n.method, n.url, n.type, n.body, n.save === undefined ? null : n.save] : null;
 };
 g.__step = (kind, target, value, name, mime) => { stepping = true; return act.step(kind, target, value, name, mime); };
-g.__stepped = () => { stepping = false; };
+// Also says why a form was not sent, which may be known only now.
+g.__stepped = () => { stepping = false; return act.why(); };
 g.__has = (text) => act.has(text);
 // The address that the page shows, which a script can change without loading another.
 g.__at = () => pageURL.href;
-g.__until = (millis) => now() + millis;
+g.__until = (millis) => { fired = 0; return now() + millis; };
 g.__storage = () => JSON.stringify({ local: localStorage._all(), session: sessionStorage._all() });
 // The page as it is now, to be opened in a browser and looked at. Nothing in it runs there.
 g.__snapshot = () => {
@@ -853,6 +962,7 @@ g.__snapshot = () => {
     if (secret(live) || live.type === 'hidden') field.removeAttribute('value');
     else if (field.localName === 'textarea') field.textContent = live.value;
     else if (live.type !== 'file') field.setAttribute('value', live.value);
+    if (live.type === 'checkbox' || live.type === 'radio') field.toggleAttribute('checked', live.checked);
   });
   for (const e of [...copy.querySelectorAll('script, noscript, base, meta[http-equiv]')]) e.remove();
   const head = `<meta charset="utf-8"><meta http-equiv="Content-Security-Policy" content="script-src 'none'; object-src 'none'"><base href="${esc(document.baseURI)}">`;

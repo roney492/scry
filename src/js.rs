@@ -173,8 +173,10 @@ struct Answer {
 /// Where a page went.
 enum Went {
     To { status: u32, kind: String, url: String, body: Vec<u8> },
-    /// The page stays, and this says why.
-    Stays(String),
+    /// The page stays: a file that it handed out was saved, or was not asked to be. This says which.
+    Saved(String),
+    /// The page was not gone to, and this says why. Steps that were meant for it are not taken.
+    Refused(String),
 }
 
 fn is_script(kind: &str) -> bool {
@@ -456,7 +458,7 @@ impl Fetcher {
             if !(from_mine && to_mine) {
                 let scheme = if target.https { "https" } else { "http" };
                 let what = if plain { "not gone to" } else { "not sent" };
-                return Ok(Went::Stays(format!("{what}: {method} {scheme}://{}, which is not an origin that was named", target.host)));
+                return Ok(Went::Refused(format!("{what}: {method} {scheme}://{}, which is not an origin that was named", target.host)));
             }
             let addresses = self.addresses(&target, &mut at_home)?;
             let mut lines = "Accept: text/html,application/xhtml+xml,*/*;q=0.8\r\n".to_string();
@@ -485,14 +487,14 @@ impl Fetcher {
             }
             let coded = |name: &str, fine: &str| header(head, name).is_some_and(|c| !c.eq_ignore_ascii_case("identity") && !c.eq_ignore_ascii_case(fine));
             if coded("transfer-encoding", "chunked") || coded("content-encoding", "identity") {
-                return Ok(Went::Stays("the page that it goes to is compressed, which is not supported yet".to_string()));
+                return Ok(Went::Refused("the page that it goes to is compressed, which is not supported yet".to_string()));
             }
             let kind = header(head, "content-type").unwrap_or("").to_string();
             let disposition = header(head, "content-disposition").unwrap_or("");
             let attached = disposition.trim().to_ascii_lowercase().starts_with("attachment");
             if !save.is_empty() || attached || !(kind.is_empty() || is_text(&kind)) {
                 if reply.cut {
-                    return Ok(Went::Stays("the file was too long, or came only in part, and was not saved".to_string()));
+                    return Ok(Went::Refused("the file was too long, or came only in part, and was not saved".to_string()));
                 }
                 let mut name = web::file_name(disposition);
                 if name.is_empty() {
@@ -501,7 +503,7 @@ impl Fetcher {
                 if name.is_empty() || name == "download" {
                     name = target.path.split('?').next().unwrap_or("").rsplit('/').next().unwrap_or("").to_string();
                 }
-                return Ok(Went::Stays(self.save(&name, &reply.body)));
+                return Ok(Went::Saved(self.save(&name, &reply.body)));
             }
             let mut doc = self.doc.lock().unwrap();
             *doc = Doc::new(&url)?;
@@ -631,7 +633,7 @@ fn follow(js: &mut engine::Js, fetcher: &Arc<Fetcher>, mut status: u32, started:
             }
             // Only an app goes anywhere, sets cookies or hands out files: what else the engine says of it is refused.
             5 if !fetcher.app() || requests >= MAX_REQUESTS => {
-                engine::reply(js, 0, "", "", "", "", b"the page was not gone to", false);
+                engine::reply(js, 0, "", "", "", "", b"the page was not gone to", true);
             }
             5 => {
                 requests += 1;
@@ -648,11 +650,15 @@ fn follow(js: &mut engine::Js, fetcher: &Arc<Fetcher>, mut status: u32, started:
                         // Of the new page, what its origin kept takes the place of the headers.
                         engine::reply(js, new, &kind, &url, &storage, &cookies, &body, false);
                     }
-                    Ok(Went::Stays(why)) => {
-                        engine::reply(js, 0, "", "", "", "", why.as_bytes(), false);
+                    // With a status of 0, `binary` says that the page that was meant did not come.
+                    Ok(Went::Saved(line)) => {
+                        engine::reply(js, 0, "", "", "", "", line.as_bytes(), false);
+                    }
+                    Ok(Went::Refused(why)) => {
+                        engine::reply(js, 0, "", "", "", "", why.as_bytes(), true);
                     }
                     Err(_) => {
-                        engine::reply(js, 0, "", "", "", "", b"the page that it goes to could not be read, or was refused", false);
+                        engine::reply(js, 0, "", "", "", "", b"the page that it goes to could not be read, or was refused", true);
                     }
                 }
             }

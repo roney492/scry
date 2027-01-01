@@ -21,7 +21,7 @@ use rquickjs::{Array, Context, Ctx, Exception, Function, Module, Object, Runtime
 mod os;
 
 const BUNDLE: &str = include_str!("../dom/bundle.js");
-const MAX_URL: usize = 2048;
+const MAX_URL: usize = 7000;
 /// More than Scry reads of a reply, even if every byte of it became a U+FFFD.
 const MAX_BODY: usize = 64 << 20;
 const MAX_DOM: usize = 8 << 20;
@@ -41,8 +41,10 @@ const MEMORY: u64 = 512 << 20;
 const LATE: u32 = 1 << 6;
 /// How many pages one call may go through.
 const MAX_PAGES: u32 = 12;
-/// How far past a step the page's own time may run, in milliseconds.
+/// How far the page's own time may run for what a step is about to turn up, in milliseconds.
 const STEP_MS: f64 = 10_000.0;
+/// And after a step that was taken, which leaves a message that soon goes away still there to be read.
+const SETTLE_MS: f64 = 2_500.0;
 
 fn bad(what: &str) -> io::Error {
     io::Error::new(io::ErrorKind::InvalidData, what.to_string())
@@ -741,6 +743,7 @@ fn go(ctx: &Ctx<'_>, nav: Array<'_>, run: &mut Run) -> rquickjs::Result<Option<L
     let body = bytes_of(&body);
     if run.pages > MAX_PAGES || !is_plain(&url) || !is_method(&method) || body.len() > MAX_BODY {
         run.say("the page was not gone to: too many pages, or an address that cannot be asked for");
+        run.failed = run.done as u32;
         return Ok(None);
     }
     // Empty stands for none, and a file to save with no name of its own is "download".
@@ -754,6 +757,10 @@ fn go(ctx: &Ctx<'_>, nav: Array<'_>, run: &mut Run) -> rquickjs::Result<Option<L
     let got = answer();
     if got.status == 0 {
         run.say(&got.body);
+        // Unless a file was saved, what follows was meant for the page that did not come: stop here.
+        if got.binary {
+            run.failed = run.done as u32;
+        }
         return Ok(None);
     }
     if got.status >= 400 {
@@ -776,7 +783,13 @@ fn settle(ctx: &Ctx<'_>, millis: f64, deadline: Instant) -> bool {
     })
 }
 
-/// Takes the next step, and says what came of it.
+/// Whether the page is on its way to another.
+fn is_going(ctx: &Ctx<'_>) -> rquickjs::Result<bool> {
+    ctx.globals().get::<_, Function>("__goes")?.call::<_, String>(()).map(|url| !url.is_empty())
+}
+
+/// Takes the next step, and says what came of it. One that is for the page that this one is about to go to
+/// is left for it.
 fn take_step(ctx: &Ctx<'_>, run: &mut Run, deadline: Instant) -> rquickjs::Result<()> {
     let number = run.done + 1;
     let step = &run.steps[run.done];
@@ -795,6 +808,10 @@ fn take_step(ctx: &Ctx<'_>, run: &mut Run, deadline: Instant) -> rquickjs::Resul
         let has: Function = globals.get("__has")?;
         if !has.call::<_, bool>((target.as_str(),))? {
             settle(ctx, 3.0 * STEP_MS, deadline);
+            if is_going(ctx)? {
+                run.done -= 1;
+                return Ok(());
+            }
             if !has.call::<_, bool>((target.as_str(),))? {
                 wrong = "the page never said that".to_string();
             }
@@ -806,11 +823,19 @@ fn take_step(ctx: &Ctx<'_>, run: &mut Run, deadline: Instant) -> rquickjs::Resul
         // What it is about may still be on its way.
         if wrong.starts_with("no ") {
             settle(ctx, STEP_MS, deadline);
+            if is_going(ctx)? {
+                run.done -= 1;
+                return Ok(());
+            }
             wrong = call(&act)?;
         }
         jobs(ctx);
-        settle(ctx, STEP_MS, deadline);
-        globals.get::<_, Function>("__stepped")?.call::<_, ()>(())?;
+        settle(ctx, SETTLE_MS, deadline);
+        // Why a form was not sent, if that was only known once the page had done its part.
+        let late: String = globals.get::<_, Function>("__stepped")?.call(())?;
+        if wrong.is_empty() {
+            wrong = late;
+        }
     }
     let mut line = format!("step {number}, {kind} {target}: {}", if wrong.is_empty() { "done" } else { &wrong });
     TROUBLE.with_borrow(|trouble| {

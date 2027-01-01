@@ -199,7 +199,7 @@ else
 fi
 refused "unknown options" "usage:" --link "$base/index.html"
 refused "a flag after the URL" "usage:" "$base/index.html" --allow-private
-refused "a URL that is too long" "too long" "http://example.com/$(printf 'a%.0s' $(seq 3000))"
+refused "a URL that is too long" "too long" "http://example.com/$(printf 'a%.0s' $(seq 8000))"
 has "braces in a link are escaped" "{#8} $base/x%7B2%7D" "$tricks"
 
 # HTTPS
@@ -415,6 +415,30 @@ has "app: handlers written into the HTML run, and can say no" "row of Open row; 
 has "app: also the body's onload" "loaded" "$page"
 hasnt "app: and what they say no to is not gone to" "now at" "$page"
 has "app: a framework finds the input event" "input events: true" "$page"
+page=$(run --do "click INV-7 >> Delete" --do "fill Query=plums" --do "click Search" --do "click Terms" --do "click Tell" \
+  --do "click Next page" --do "click Back" --do "click ORD-2 >> Cancel" "$base/app/records.html")
+has "app: the button of that record, not of one whose number starts alike" "delete INV-7; " "$page"
+has "app: a handler set as a property can say no" "searched plums; " "$page"
+has "app: a box stays ticked when the page writes it again" "terms true; " "$page"
+has "app: events come down from the window, and one listener's error stops no other" "window; heard on tell; " "$page"
+has "app: back within the page" "back at the start; " "$page"
+has "app: a button of one card" "cancel; " "$page"
+has "app: SHA-256, as sign-ins ask" "sha ba7816bf8f01cfea; " "$page"
+has "app: a response read as a stream" "stream <!doctype; " "$page"
+page=$(run --do "click ORD-1 >> Cancel" "$base/app/records.html" || true)
+has "app: a record with no such button gets no other's" 'nothing to click says "ORD-1 >> Cancel"' "$page"
+hasnt "app: and nothing else is clicked" "cancel; " "$page"
+page=$(run --do "fill Pin=1234" --do "click Peek" "$base/app/records.html" || true)
+has "app: a password is not put in an address" "would put a password in the address" "$page"
+page=$(run --do "click Send by script" "$base/app/records.html")
+has "app: a script sends a form" "source = submit-call" "$page"
+page=$(run --do "click Away" --do "click Tell" "$base/app/records.html" || true)
+has "app: an origin that was not named is not gone to" "not an origin that was named" "$page"
+has "app: which fails the step that led there" "step 1 could not be done" "$page"
+hasnt "app: and no further step is taken" "step 2" "$page"
+printf 'scry-session 1\n' > "$site/kept.txt"
+refused "app: a session file is not uploaded" "session file" \
+  --allow-private --do "upload Attachment=$site/kept.txt" "$base/app/edit.html"
 page=$(run --session "$kept" --do "click Clear" "$base/app/list.html")
 has "app: a click that fails in the page is told of" "script error" "$page"
 refused "app: a form with a required field empty is not sent" '"customer" is required' \

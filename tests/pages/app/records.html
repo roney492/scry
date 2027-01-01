@@ -1,0 +1,38 @@
+<!doctype html>
+<html lang="en"><head><meta charset="utf-8"><title>Records</title></head>
+<body>
+<h1>Records of INV-7</h1>
+<table>
+  <tr><td>INV-71</td><td><button>Delete</button></td></tr>
+  <tr><td>INV-7</td><td><button>Delete</button></td></tr>
+</table>
+<div class="card"><h2>ORD-1</h2><p>Paid, so it stays</p></div>
+<div class="card"><h2>ORD-2</h2><button>Cancel</button></div>
+<p id="said"></p>
+<form id="quiet"><input name="q" aria-label="Query"><button>Search</button></form>
+<form id="peek"><input type="password" name="pin" aria-label="Pin"><button>Peek</button></form>
+<form method="post" action="save"><input type="hidden" name="source" value="submit-call"></form>
+<label><input type="checkbox" id="terms"> Terms</label>
+<button id="tell">Tell</button> <button id="send">Send by script</button>
+<button id="step">Next page</button> <button id="back">Back</button>
+<a id="away">Away</a>
+<script>
+const say = (text) => { document.getElementById('said').textContent += `${text}; `; };
+// As a framework does: one listener high up, which asks where the event came from and where it is heard.
+document.addEventListener('click', (e) => { if (e.target.textContent === 'Delete') say(`delete ${e.target.closest('tr').cells?.[0]?.textContent || e.target.closest('tr').querySelector('td').textContent}`); if (e.target.textContent === 'Cancel') say('cancel'); });
+window.addEventListener('click', (e) => { if (e.target.id === 'tell') say('window'); }, true);
+const tell = document.getElementById('tell');
+tell.addEventListener('click', () => { null.gone = 1; });
+tell.addEventListener('click', function (e) { say(`heard on ${e.currentTarget === this ? this.id : 'the wrong one'}`); });
+document.getElementById('quiet').onsubmit = function () { say(`searched ${this.q.value}`); return false; };
+document.getElementById('send').addEventListener('click', () => document.forms[2].submit());
+// As React writes a box again.
+document.getElementById('terms').addEventListener('change', (e) => { e.target.defaultChecked = false; say(`terms ${e.target.checked}`); });
+window.addEventListener('popstate', (e) => say(`back at ${e.state?.page ?? 'the start'}`));
+document.getElementById('step').addEventListener('click', () => history.pushState({ page: 'two' }, '', '#two'));
+document.getElementById('back').addEventListener('click', () => history.back());
+document.getElementById('away').href = `http://localhost:${location.port}/app/records.html`;
+crypto.subtle.digest('SHA-256', new TextEncoder().encode('abc')).then((d) => say(`sha ${[...new Uint8Array(d)].map((b) => b.toString(16).padStart(2, '0')).join('').slice(0, 16)}`));
+fetch('records.html').then((r) => r.body.getReader().read()).then(({ value }) => say(`stream ${new TextDecoder().decode(value).slice(0, 9)}`));
+</script>
+</body></html>

@@ -55,7 +55,9 @@ const LITTLE_TEXT: usize = 300;
 const MENU_LINKS: usize = 10;
 /// How many <nav>, <header> and lists in it may be open. What is deeper is no menu.
 const MAX_OPEN: usize = 64;
-const MAX_URL: usize = 2048;
+const MAX_URL: usize = 7000;
+/// A longer link is left out of the text.
+const MAX_LINK: usize = 2048;
 /// How much of a server's own words an error message repeats.
 const MAX_QUOTE: usize = 200;
 /// The longest line that may say how long a chunk is.
@@ -728,7 +730,9 @@ fn fetch(start: &str, allow_private: bool, ca_file: &str, session: &mut Session,
         let mut lines = "Accept: text/html,text/plain;q=0.9,*/*;q=0.1\r\n".to_string();
         let path = target.path.split('?').next().unwrap_or("/");
         let place = web::Place { https: target.https, host: &target.name, path };
-        if session.app {
+        // A session's cookies are for origins that were named, and not for one that a redirect led to.
+        let named = session.app && session.is_named(&Origin { https: target.https, authority: target.authority.clone() });
+        if named {
             let cookies = session.jar.cookies(&place, false);
             if !cookies.is_empty() {
                 lines.push_str(&format!("Cookie: {cookies}\r\n"));
@@ -737,8 +741,8 @@ fn fetch(start: &str, allow_private: bool, ca_file: &str, session: &mut Session,
         let reply = exchange(&mut conn, "GET", &target, &lines, &[], false, started)?;
         let head = reply.head.as_str();
         let status = status_of(head)?;
-        // One that a redirect led to sets none, unless the user named it.
-        if session.app && session.is_named(&Origin { https: target.https, authority: target.authority.clone() }) {
+        // Nor does such an origin set any.
+        if named {
             for line in head.lines().skip(1).filter_map(|line| value_of(line, "set-cookie")) {
                 session.jar.take(line, &place, false);
             }
@@ -1525,7 +1529,7 @@ fn report(asked: &str, page: &Page, view: &View, scripts: &Scripts, mark: &str, 
                 continue;
             };
             let link = shell_safe(&escape(&resolve(&base, link.trim())));
-            let line = if link.len() > MAX_URL {
+            let line = if link.len() > MAX_LINK {
                 format!("{{#{number}}} (a URL of {} characters, left out)\n", link.len())
             } else {
                 format!("{{#{number}}} {link}\n")
@@ -1670,6 +1674,10 @@ fn step_of(text: &str) -> Result<Step, String> {
             if found.components().any(|part| part.as_os_str().to_string_lossy().starts_with('.')) {
                 return Err("a hidden file, or one in a hidden folder, is not uploaded".to_string());
             }
+            // On Linux these hold what a running program knows, its environment too.
+            if ["/proc", "/sys", "/dev"].iter().any(|root| found.starts_with(root)) {
+                return Err("a file of the system is not uploaded".to_string());
+            }
             // A pipe or a device could be read for ever.
             if !found.is_file() {
                 return Err("only a regular file can be uploaded".to_string());
@@ -1678,6 +1686,10 @@ fn step_of(text: &str) -> Result<Step, String> {
             io::Read::read_to_end(&mut io::Read::take(file, MAX_UPLOAD + 1), &mut step.value).map_err(|e| format!("cannot read the file to upload: {e}"))?;
             if step.value.len() as u64 > MAX_UPLOAD {
                 return Err("the file to upload is too large".to_string());
+            }
+            // Whoever has it is signed in.
+            if step.value.starts_with(b"scry-session ") {
+                return Err("a session file of Scry's is not uploaded".to_string());
             }
             step.name = std::path::Path::new(path).file_name().map_or_else(|| "file".to_string(), |name| name.to_string_lossy().into_owned());
             step.mime = mime_of(&step.name).to_string();

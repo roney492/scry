@@ -152,16 +152,16 @@ scry --allow-private --session ~/orders.session --do 'fill Status=Late' --do 'cl
 | `open URL` | Goes to another page, as a link would |
 | `wait TEXT` | Waits until the page says TEXT |
 
-A FIELD or TEXT is what a person sees (label, button text, placeholder), its `name` or `id`, or a CSS selector. `Delete[2]` is the second one, and `INV-7 >> Delete` is the one next to INV-7. A `VALUE` of `env:SCRY_NAME` is read from that variable. Each step is reported as done or not, with what failed behind it, such as `(but POST /api/save → 500)`. After one that could not be done, no other is taken, and Scry exits with 1.
+A FIELD or TEXT is what a person sees (label, button text, placeholder), its `name` or `id`, or a CSS selector. `Delete[2]` is the second one, and `INV-7 >> Delete` is the one in the row or card that says INV-7. If that one has none, the step fails: it never takes another record's. A `VALUE` of `env:SCRY_NAME` is read from that variable. Each step is reported as done or not, with what failed behind it, such as `(but POST /api/save → 500)`. After one that could not be done, or that led to a page that was refused, no other is taken, and Scry exits with 1.
 
 - `--log` adds the requests and the console: what a developer would look for in a browser's tools.
 - `--download DIR` saves the files that the app hands out, as `scry-<name>`. It never writes over one.
 - `--save FILE` writes the page as it is at the end, as HTML to open in a browser and look at. It is a copy, not a window: nothing in it runs, and passwords are not in it.
 - `--insecure` takes a certificate that does not hold, such as an expired one on a portal of your own. Only at a private address, and the first line says `certificate not checked`. Whoever can take over that address then gets what is sent, the session's cookies too.
 
-**The app is only where you point it.** Anything but a plain GET, and cookies, go only from and to the origin that you typed, and those of `--allow` (one flag each: `--allow https://login.example.com`). A page of any other origin is not gone to, and a redirect from the typed address to another site gets no step. `--allow` opens a private address only when the typed page is on one itself. A `confirm()` that a step leads to is accepted; one that a page asks by itself is not.
+**The app is only where you point it.** Anything but a plain GET, and cookies, go only from and to the origin that you typed, and those of `--allow` (one flag each: `--allow https://login.example.com`). A page of any other origin is not gone to, and a redirect from the typed address to another site gets no step. `--allow` opens a private address only when the typed page is on one itself. A `confirm()` that a step leads to is accepted; one that a page asks by itself is not. A form that would put a password in the address is not sent. Hidden files, Linux's `/proc`, `/sys` and `/dev`, and Scry's own session files are not uploaded.
 
-**Not there:** no layout or CSS, so nothing is dragged, hovered by position or drawn on; no frames, workers or WebSockets; no passkeys or CAPTCHAs; a PDF is saved, not rendered. One call takes up to 90 seconds and 12 pages.
+**Not there:** no layout or CSS, so nothing is dragged, hovered by position or drawn on; no frames, workers or WebSockets; no passkeys or CAPTCHAs; a PDF is saved, not rendered. Of `crypto.subtle` there is only SHA-256, and back and forward work within one page only. One call takes up to 90 seconds and 12 pages.
 
 ## 🪟 On Windows
 
@@ -191,7 +191,7 @@ The plugin runs your build, in Git Bash and in PowerShell, if the environment va
 
 | ✅ Works today | 🔜 Not yet |
 |---|---|
-| HTTP and HTTPS ([rustls](https://github.com/rustls/rustls), Mozilla's root certificates built in, and those that the system trusts) | JavaScript on native Windows |
+| HTTP and HTTPS ([rustls](https://github.com/rustls/rustls), Mozilla's root certificates built in, and those that the system trusts) | A proof-checked Windows program |
 | JavaScript with `--js`, on Linux and Windows | Layout and CSS |
 | Clicking, forms, uploads and downloads with `--do` | A window to watch |
 | Cookies and sign-ins with `--session` | Frames, workers, WebSockets |

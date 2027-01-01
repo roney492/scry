@@ -133,7 +133,7 @@ pub fn jail() -> io::Result<()> {
     unsafe {
         // Whatever the parent left open goes first, so that the pipes are all there is.
         check(libc::syscall(libc::SYS_close_range, 3u32, u32::MAX, 0u32))?;
-        for (what, most) in [(libc::RLIMIT_AS, 3u64 << 29), (libc::RLIMIT_CPU, 30), (libc::RLIMIT_CORE, 0), (libc::RLIMIT_FSIZE, 0)] {
+        for (what, most) in [(libc::RLIMIT_AS, 3u64 << 29), (libc::RLIMIT_CPU, 90), (libc::RLIMIT_CORE, 0), (libc::RLIMIT_FSIZE, 0)] {
             check(libc::setrlimit(what, &libc::rlimit { rlim_cur: most, rlim_max: most }) as i64)?;
         }
         check(libc::prctl(libc::PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0) as i64)?;

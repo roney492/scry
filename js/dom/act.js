@@ -74,23 +74,27 @@ const choose = (select, wanted) => {
   for (const option of all('option', select)) option.toggleAttribute('selected', option === wanted);
 };
 
-const isChecked = (input) => input.hasAttribute('checked');
+// Whether a box is ticked is not its `checked` attribute, which React writes again as it was at first.
+const ticked = new WeakMap();
+const isChecked = (input) => ticked.get(input) ?? input.hasAttribute('checked');
 const check = (input, on) => {
-  input.toggleAttribute('checked', on);
+  ticked.set(input, on);
   const name = input.getAttribute('name');
   if (!on || input.type !== 'radio' || !name) return;
-  for (const other of all('input')) if (other !== input && other.type === 'radio' && other.getAttribute('name') === name && formOf(other) === formOf(input)) other.removeAttribute('checked');
+  for (const other of all('input')) if (other !== input && other.type === 'radio' && other.getAttribute('name') === name && formOf(other) === formOf(input)) ticked.set(other, false);
 };
 
+const off = (c) => c.disabled || !!c.closest('fieldset[disabled]');
+
 const missingValue = (c) => {
-  if (!c.hasAttribute('required') || c.disabled) return false;
+  if (!c.hasAttribute('required') || off(c)) return false;
   if (c.localName === 'input' && c.type === 'checkbox') return !isChecked(c);
   if (c.localName === 'input' && c.type === 'radio') return !all('input', formOf(c) || g.document).some((o) => o.type === 'radio' && o.getAttribute('name') === c.getAttribute('name') && isChecked(o));
   if (c.localName === 'input' && c.type === 'file') return !(chosen.get(c) || []).length;
   return c.value === '';
 };
 const invalid = (c) => {
-  if (c.localName === 'button' || c.disabled) return '';
+  if (c.localName === 'button' || off(c)) return '';
   if (missingValue(c)) return 'is required';
   const value = c.localName === 'input' ? c.value : '';
   if (!value) return '';
@@ -112,7 +116,7 @@ export function entries(form, submitter) {
   for (const c of controls(form)) {
     const name = c.getAttribute('name');
     const type = c.localName === 'button' ? c.type : c.localName === 'input' ? c.type : '';
-    if (c.disabled) continue;
+    if (off(c)) continue;
     if (type === 'image' && c === submitter) { out.push([name ? `${name}.x` : 'x', '0'], [name ? `${name}.y` : 'y', '0']); continue; }
     if (!name) continue;
     if (c.localName === 'select') for (const o of selected(c)) out.push([name, optionValue(o)]);
@@ -156,6 +160,8 @@ function send(form, submitter) {
   const list = entries(form, submitter);
   const plain = () => new g.URLSearchParams(list.map(([k, v]) => [k, v instanceof g.Blob ? v.name : v])).toString();
   if (method !== 'post') {
+    // An address is written into logs and histories.
+    if (controls(form).some((c) => c.localName === 'input' && c.type === 'password' && c.value)) { blocked = 'the form was not sent, as it would put a password in the address'; return; }
     url.search = plain();
     browser.submit({ method: 'GET', url: url.href, type: '', body: '' });
     return;
@@ -168,7 +174,10 @@ function send(form, submitter) {
 
 /** Why a form that was to be sent was not, or nothing. */
 let blocked = '';
-function requestSubmit(form, submitter) {
+// A step's own click: what it does then waits for the jobs that its listeners queued, as in a browser,
+// where React has redrawn by the time the form is sent.
+let byStep = false;
+function requestSubmit(form, submitter, later) {
   if (!form.hasAttribute('novalidate') && !submitter?.hasAttribute('formnovalidate')) {
     const wrong = controls(form).map((c) => [c, invalid(c)]).filter(([, why]) => why);
     if (wrong.length) {
@@ -177,7 +186,8 @@ function requestSubmit(form, submitter) {
       return;
     }
   }
-  if (!fire(form, 'submit', { submitter }).defaultPrevented) send(form, submitter);
+  const go = () => { if (form.isConnected && !fire(form, 'submit', { submitter }).defaultPrevented) send(form, submitter); };
+  if (later) g.queueMicrotask(go); else go();
 }
 
 // ---- handlers written into the HTML ---------------------------------------------------------------
@@ -238,7 +248,7 @@ function activation(target) {
     if (name === 'button' || (name === 'input' && /^(submit|image|reset|button)$/.test(type))) {
       const form = !e.disabled && formOf(e);
       if (!form) return null;
-      if (type === 'submit' || type === 'image') return { run: () => requestSubmit(form, e) };
+      if (type === 'submit' || type === 'image') return { run: (later) => requestSubmit(form, e, later) };
       return type === 'reset' ? { run: () => form.reset() } : null;
     }
     if (name === 'input' && (type === 'checkbox' || type === 'radio')) {
@@ -248,7 +258,7 @@ function activation(target) {
       const was = isChecked(e);
       check(e, type === 'radio' || !was);
       return {
-        undo: () => { for (const [o, on] of before) o.toggleAttribute('checked', on); },
+        undo: () => { for (const [o, on] of before) ticked.set(o, on); },
         run: () => { if (was !== isChecked(e)) { fire(e, 'input', { cancelable: false }); fire(e, 'change', { cancelable: false }); } },
       };
     }
@@ -279,7 +289,7 @@ export function install(window, hooks) {
   property(Button, 'value', function () { return this.getAttribute('value') ?? ''; }, function (v) { this.setAttribute('value', v); });
   property(Input, 'defaultValue', function () { return this.getAttribute('value') ?? ''; }, function (v) { this.setAttribute('value', v); });
   property(Input, 'checked', function () { return isChecked(this); }, function (v) { check(this, !!v); });
-  property(Input, 'defaultChecked', function () { return isChecked(this); }, function (v) { this.toggleAttribute('checked', !!v); });
+  property(Input, 'defaultChecked', function () { return this.hasAttribute('checked'); }, function (v) { this.toggleAttribute('checked', !!v); });
   property(Input, 'files', function () { return this.type === 'file' ? chosen.get(this) || [] : null; }, function (v) { chosen.set(this, [...v]); });
   property(Input, 'valueAsNumber', function () { return this.value === '' ? NaN : +this.value; }, function (v) { typed.set(this, String(v)); });
 
@@ -330,10 +340,14 @@ export function install(window, hooks) {
     Form.prototype.checkValidity = Form.prototype.reportValidity = function () { return controls(this).every((c) => !invalid(c)); };
     Form.prototype.reset = function () {
       if (fire(this, 'reset').defaultPrevented) return;
-      for (const c of controls(this)) { typed.delete(c); chosen.delete(c); }
+      for (const c of controls(this)) { typed.delete(c); chosen.delete(c); ticked.delete(c); }
     };
   }
-  Object.defineProperty(g.document, 'forms', { configurable: true, get: () => all('form').map(named) });
+  Object.defineProperty(g.document, 'forms', { configurable: true, get: () => {
+    const forms = all('form').map(named);
+    for (const form of forms) for (const key of [form.getAttribute('name'), form.id]) if (key && !(key in forms)) forms[key] = form;
+    return forms;
+  } });
   Object.defineProperty(g.document, 'activeElement', { configurable: true, get: () => (focused && focused.isConnected ? focused : g.document.body) });
 
   const element = g.Element.prototype;
@@ -341,9 +355,11 @@ export function install(window, hooks) {
   Object.defineProperty(element, 'dispatchEvent', { configurable: true, writable: true, value(event) {
     wire(this, event.type, event.bubbles);
     const act = event.type === 'click' ? activation(this) : null;
+    const later = act && byStep;
+    if (event.type === 'click') byStep = false;
     let result = true;
     try { result = dispatch.call(this, event); } catch (e) { threw(event.type, e); }
-    if (act) { if (event.defaultPrevented) act.undo?.(); else act.run(); }
+    if (act) { if (event.defaultPrevented) act.undo?.(); else act.run(later); }
     return result;
   } });
   // linkedom has methods of these names on HTMLElement too, which would stand before these.
@@ -365,12 +381,21 @@ export function concealed(element) {
   const classes = element.getAttribute('class');
   if (!classes) return false;
   const names = classes.split(/\s+/);
+  if (names.includes('modal') && names.includes('fade') && !names.includes('show') && !names.includes('in')) return true;
   return (names.includes('d-none') && !names.some((n) => /^d-(sm|md|lg|xl|xxl)-(?!none)/.test(n)))
     || (names.includes('hidden') && !names.some((n) => /^(sm|md|lg|xl|2xl):(block|flex|inline|inline-block|inline-flex|grid|table|table-cell|contents)$/.test(n)));
 }
 const visible = (element) => {
   for (let e = element; e && e.nodeType === 1; e = e.parentNode) if (e.localName === 'template' || concealed(e)) return false;
   return true;
+};
+// The text of an element with its parts kept apart, as they are on a screen: <td>INV-7</td><td>Paid</td>
+// is two words.
+const words = (node, skip) => {
+  if (node.nodeType === 3) return node.data;
+  if (node.nodeType !== 1 || /^(script|style|template|noscript)$/.test(node.localName) || skip?.(node)) return '';
+  const inner = [...node.childNodes].map((kid) => words(kid, skip)).join('');
+  return /^(b|i|em|strong|mark|u)$/.test(node.localName) ? inner : ` ${inner} `;
 };
 
 const withoutFields = (node) => (node.nodeType === 3 ? node.data : node.nodeType !== 1 || /^(input|select|textarea|button|option)$/.test(node.localName) ? '' : [...node.childNodes].map(withoutFields).join(''));
@@ -382,7 +407,7 @@ function fieldNames(e) {
   if (wrapping) out.push(withoutFields(wrapping));
   out.push(e.getAttribute('aria-label'), labelledBy(e), e.getAttribute('placeholder'), e.getAttribute('name'), e.id, e.getAttribute('title'), e.getAttribute('data-testid'), e.getAttribute('autocomplete'));
   // A field with no label of its own has most often its name just before it, or in the cell before it.
-  const before = e.previousElementSibling || e.closest('td')?.previousElementSibling;
+  const before = e.previousElementSibling || e.closest('td')?.previousElementSibling || (e.parentNode?.children.length === 1 && e.parentNode.previousElementSibling);
   if (before && clean(before.textContent).length < 60 && !before.querySelector('input, select, textarea')) out.push(before.textContent);
   return out;
 }
@@ -397,7 +422,7 @@ const CSS = /^([#.[]|[a-z][a-z0-9]*([#.[:]|\s*>))/;
 function best(root, target, selector, names, nth, mayHide) {
   const candidates = [...(root.nodeType === 1 && root.matches(selector) ? [root] : []), ...all(selector, root)].filter((e) => mayHide?.(e) || visible(e));
   if (CSS.test(target)) {
-    try { const found = all(target, root).filter(visible); if (found.length) return found[nth - 1]; } catch {}
+    try { const found = all(target, root).filter(visible); if (found.length) return found[(nth || 1) - 1]; } catch {}
   }
   const want = norm(target);
   const ranked = [[], [], []];
@@ -406,30 +431,51 @@ function best(root, target, selector, names, nth, mayHide) {
     const rank = has.includes(want) ? 0 : has.some((n) => n.startsWith(want)) ? 1 : has.some((n) => n.includes(want)) ? 2 : -1;
     if (rank >= 0) ranked[rank].push(e);
   }
-  return ranked.find((r) => r.length)?.[nth - 1];
+  const first = ranked.find((r) => r.length);
+  // Of two with one name, the one in the form that is being filled in.
+  const form = !nth && first?.length > 1 && focused?.isConnected ? formOf(focused) : null;
+  return (form && first.find((e) => formOf(e) === form)) || first?.[(nth || 1) - 1];
 }
 
 // "Delete[2]" is the second one, and "INV-7 >> Delete" the one nearest to where it says "INV-7".
+// One record of many: a step does not look past it for what to act on.
+const RECORD = 'tr, li, [role=row], [role=listitem], article';
+const shape = (e) => `${e.localName}.${(e.getAttribute('class') || '').split(/\s+/)[0]}>${e.firstElementChild.localName}`;
+// One of several alike beside each other, as the cards of a list are.
+const oneOfMany = (e) => !!e.firstElementChild && [...(e.parentNode?.children || [])].some((o) => o !== e && o.firstElementChild && shape(o) === shape(e));
+
 function locate(target, selector, names, mayHide) {
   let near = null;
   const at = target.indexOf(' >> ');
   if (at > 0) [near, target] = [target.slice(0, at), target.slice(at + 4)];
-  let nth = 1;
+  let nth;
   const numbered = /^(.*?)\s*\[(\d+)\]$/.exec(target);
   if (numbered && numbered[1]) [target, nth] = [numbered[1], +numbered[2]];
   const body = g.document.body;
   if (near === null) {
-    const found = best(body, target, selector, names, nth, mayHide);
+    // What an open dialog holds comes before the page behind it.
+    const front = all('dialog[open], [aria-modal=true], [role=dialog][data-state=open]').filter(visible).pop();
+    const found = (front && best(front, target, selector, names, nth, mayHide)) || best(body, target, selector, names, nth, mayHide);
     if (found || selector !== CLICKABLE) return found;
     // Anything at all that says just this, as frameworks put click handlers on any element.
-    return all('*', body).filter((e) => norm(e.textContent) === norm(target) && visible(e) && ![...e.children].some((c) => norm(c.textContent) === norm(target)))[nth - 1];
+    return all('*', body).filter((e) => norm(e.textContent) === norm(target) && visible(e) && ![...e.children].some((c) => norm(c.textContent) === norm(target)))[(nth || 1) - 1];
   }
-  const want = norm(near);
-  const holds = (e) => norm(e.textContent).includes(want);
-  for (let e of all('*', body).filter((e) => holds(e) && visible(e) && ![...e.children].some(holds))) {
+  // As a word of its own: "INV-7" is not in "INV-71", nor in "INV-7-2".
+  const word = '\\p{L}\\p{N}_';
+  const escaped = norm(near).replace(/[\\^$.*+?()[\]{}|]/g, '\\$&');
+  const whole = new RegExp(`(?:^|[^${word}./-]|(?:^|[^${word}])[./-])${escaped}(?![${word}]|[./-][${word}])`, 'u');
+  const holds = (e) => whole.test(norm(words(e)));
+  let places = all('*', body).filter((e) => holds(e) && visible(e) && ![...e.children].some(holds));
+  // A heading or a search box may repeat what a record says; the record is what is meant.
+  if (places.some((e) => e.closest(RECORD))) places = places.filter((e) => e.closest(RECORD));
+  for (let e of places) {
+    const from = e;
     for (; e && e !== body.parentNode; e = e.parentNode) {
       const found = best(e, target, selector, names, nth, mayHide);
-      if (found) return found;
+      const record = found?.closest(RECORD);
+      // Never one that belongs to another record.
+      if (found && (!record || record.contains(from) || holds(record))) return found;
+      if (found || e.matches(RECORD) || oneOfMany(e)) break;
     }
   }
   return undefined;
@@ -460,7 +506,7 @@ const isOn = (value) => !/^(|off|false|no|0|unchecked)$/i.test(value.trim());
 function fill(target, value) {
   let field = locate(target, FIELDS, fieldNames);
   if (!field) return `no field says "${target}". Fields: ${listed(FIELDS)}`;
-  if (field.disabled || field.hasAttribute('readonly')) return `"${nameOf(field)}" is ${field.disabled ? 'disabled' : 'read-only'}`;
+  if (off(field) || field.hasAttribute('readonly')) return `"${nameOf(field)}" is ${off(field) ? 'disabled' : 'read-only'}`;
   if (field.localName === 'select') {
     const options = all('option', field);
     const want = norm(value);
@@ -506,13 +552,15 @@ function fill(target, value) {
 function click(target) {
   const element = locate(target, CLICKABLE, clickNames);
   if (!element) return `nothing to click says "${target}". Clickable: ${listed(CLICKABLE)}`;
-  if (element.disabled || element.getAttribute('aria-disabled') === 'true') return `"${nameOf(element)}" is disabled`;
+  if (element.disabled || element.closest('fieldset[disabled]') || element.getAttribute('aria-disabled') === 'true') return `"${nameOf(element)}" is disabled`;
   fire(element, 'pointerdown', mouse);
   const down = fire(element, 'mousedown', mouse);
   if (!down.defaultPrevented) focus(element);
   fire(element, 'pointerup', mouse);
   fire(element, 'mouseup', mouse);
+  byStep = true;
   element.click();
+  byStep = false;
   return '';
 }
 
@@ -524,7 +572,7 @@ function press(name) {
     const form = element.localName === 'input' && formOf(element);
     if (form) {
       const button = controls(form).find((c) => (c.localName === 'button' || c.localName === 'input') && (c.type === 'submit' || c.type === 'image'));
-      if (button) button.click(); else requestSubmit(form);
+      if (button) { byStep = true; button.click(); byStep = false; } else requestSubmit(form, undefined, true);
     } else if (element.localName === 'button' || element.localName === 'a') element.click();
   }
   key(element, 'keyup', name);
@@ -566,4 +614,6 @@ export function step(kind, target, value, name, mime) {
   }
 }
 
-export const has = (text) => norm(g.document.body.textContent).includes(norm(text));
+export const has = (text) => norm(words(g.document.body, concealed)).includes(norm(text));
+/** Why the last step's form was not sent, which may only be known once its jobs have run. */
+export const why = () => blocked;
