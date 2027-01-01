@@ -308,6 +308,7 @@ class Response extends Body {
   constructor(body = null, init = {}) {
     super();
     this._body = body;
+    this.body = null;
     this.status = init.status === undefined ? 200 : init.status;
     this.statusText = init.statusText || '';
     this.headers = new Headers(init.headers);
@@ -317,60 +318,12 @@ class Response extends Body {
     this.bodyUsed = false;
   }
   get ok() { return this.status >= 200 && this.status < 300; }
-  get body() {
-    if (this._body == null && this._bin === undefined) return null;
-    return this._stream ||= new g.ReadableStream({ start: (c) => { c.enqueue(bytesOf(this._bin !== undefined ? this._bin : encodeOf(this._body))); c.close(); } });
-  }
   clone() { return Object.assign(new Response(this._body, this), { _bin: this._bin }); }
   static json(data, init) { return new Response(JSON.stringify(data), { ...init, headers: { 'content-type': 'application/json' } }); }
   static error() { return new Response(null, { status: 0 }); }
 }
 define('Request', Request);
 define('Response', Response);
-// Enough of streams for what reads a response piece by piece, and for frameworks that hand a page its data
-// through one, as Next.js does. Everything is queued at once: nothing holds a source back.
-if (!g.ReadableStream) define('ReadableStream', class ReadableStream {
-  constructor(source = {}) {
-    const queue = [], waiting = [];
-    let closed = false, failed;
-    const serve = () => {
-      while (waiting.length && (queue.length || closed || failed !== undefined)) {
-        const [yes, no] = waiting.shift();
-        if (queue.length) yes({ value: queue.shift(), done: false }); else if (failed !== undefined) no(failed); else yes({ value: undefined, done: true });
-      }
-    };
-    const controller = { desiredSize: 1, enqueue: (chunk) => { queue.push(chunk); serve(); }, close: () => { closed = true; serve(); }, error: (e) => { failed = e; serve(); } };
-    this.locked = false;
-    this._read = () => new Promise((yes, no) => {
-      waiting.push([yes, no]);
-      if (!queue.length && !closed && source.pull) source.pull(controller);
-      serve();
-    });
-    this.cancel = (reason) => { closed = true; queue.length = 0; source.cancel?.(reason); serve(); return Promise.resolve(); };
-    source.start?.(controller);
-  }
-  getReader() {
-    this.locked = true;
-    return { read: this._read, cancel: this.cancel, releaseLock: () => { this.locked = false; } };
-  }
-  tee() {
-    const reader = this.getReader(), ends = [];
-    const out = [0, 1].map(() => new g.ReadableStream({ start: (c) => { ends.push(c); } }));
-    const pump = () => reader.read().then(({ value, done }) => {
-      for (const end of ends) if (done) end.close(); else end.enqueue(value);
-      if (!done) pump();
-    }, (e) => { for (const end of ends) end.error(e); });
-    pump();
-    return out;
-  }
-  async *[Symbol.asyncIterator]() {
-    for (const reader = this.getReader(); ;) {
-      const { value, done } = await reader.read();
-      if (done) return;
-      yield value;
-    }
-  }
-});
 // What the server sets for scripts to read, such as a token against forged requests.
 let jar = '';
 // One request, through Scry. Gives null if it was not made.

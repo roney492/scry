@@ -38,6 +38,5 @@ document.getElementById('step').addEventListener('click', () => history.pushStat
 document.getElementById('back').addEventListener('click', () => history.back());
 document.getElementById('away').href = `http://localhost:${location.port}/app/records.html`;
 crypto.subtle.digest('SHA-256', new TextEncoder().encode('abc')).then((d) => say(`sha ${[...new Uint8Array(d)].map((b) => b.toString(16).padStart(2, '0')).join('').slice(0, 16)}`));
-fetch('records.html').then((r) => r.body.getReader().read()).then(({ value }) => say(`stream ${new TextDecoder().decode(value).slice(0, 9)}`));
 </script>
 </body></html>

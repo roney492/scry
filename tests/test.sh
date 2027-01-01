@@ -424,7 +424,6 @@ has "app: events come down from the window, and one listener's error stops no ot
 has "app: back within the page" "back at the start; " "$page"
 has "app: a button of one card" "cancel;" "$page"
 has "app: SHA-256, as sign-ins ask" "sha ba7816bf8f01cfea; " "$page"
-has "app: a response read as a stream" "stream <!doctype; " "$page"
 page=$(run --do "click ORD-1 >> Cancel" "$base/app/records.html" || true)
 has "app: a record with no such button gets no other's" 'nothing to click says "ORD-1 >> Cancel"' "$page"
 hasnt "app: and nothing else is clicked" "cancel;" "$page"

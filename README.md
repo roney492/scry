@@ -161,7 +161,7 @@ A FIELD or TEXT is what a person sees (label, button text, placeholder), its `na
 
 **The app is only where you point it.** Anything but a plain GET, and cookies, go only from and to the origin that you typed, and those of `--allow` (one flag each: `--allow https://login.example.com`). A page of any other origin is not gone to, and a redirect from the typed address to another site gets no step. `--allow` opens a private address only when the typed page is on one itself. A `confirm()` that a step leads to is accepted; one that a page asks by itself is not. A form that would put a password in the address is not sent. Hidden files, Linux's `/proc`, `/sys` and `/dev`, and Scry's own session files are not uploaded.
 
-**Not there:** no layout or CSS, so nothing is dragged, hovered by position or drawn on; no frames, workers or WebSockets; no passkeys or CAPTCHAs; a PDF is saved, not rendered. Of `crypto.subtle` there is only SHA-256, and back and forward work within one page only. One call takes up to 90 seconds and 12 pages.
+**Not there:** no layout or CSS, so nothing is dragged, hovered by position or drawn on; no frames, workers or WebSockets; no passkeys or CAPTCHAs; a PDF is saved, not rendered. Of `crypto.subtle` there is only SHA-256, and back and forward work within one page only. There is no `ReadableStream`, so a Next.js App Router page shows what the server sent, and its scripts do not bring it to life. One call takes up to 90 seconds and 12 pages.
 
 ## 🪟 On Windows
 
