@@ -6,6 +6,8 @@ license = "Apache-2.0"
 publish = false
 
 [dependencies]
-libc = "0.2"
 rquickjs = { version = "=0.15.0", features = ["loader"] }
 url = "2"
+
+[target.'cfg(unix)'.dependencies]
+libc = "0.2"

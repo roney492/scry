@@ -1,25 +1,39 @@
-//! Scry: fetch one page over HTTP or HTTPS and print its text, with links numbered.
+//! Scry: fetch a page over HTTP or HTTPS and print its text, with links numbered. With --do it also acts
+//! on the page: it fills forms, clicks, signs in, and prints where that led.
 //!
-//! `scry [--js] [--allow-private] [--links] [--meta] [--from N] [--max N] [--find TEXT] [--fail] [--expect TEXT] [--ca-file PEM] URL`
+//! `scry [flags] URL`, with the flags that `USAGE` names.
 //!
-//! Not here yet: gzip, cookies, filling in forms, clicking, and a real HTML parser.
+//! Not here yet: gzip, and a real HTML parser without --js.
 
 mod conn;
 mod entities;
 mod forms;
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", windows))]
 mod js;
 mod seams;
+mod web;
 
 use std::env::VarError;
 use std::io::{self, Write};
 use std::net::{IpAddr, SocketAddr, TcpStream, ToSocketAddrs, UdpSocket};
 use std::process::ExitCode;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
 use conn::{Conn, Received};
 
-const MAX_REPLY: usize = 4 << 20;
+const USAGE: &str = "usage: scry [--js] [--do STEP]... [--session FILE] [--allow ORIGIN]... [--allow-private] [--insecure] [--links] [--log] [--meta] [--from N] [--max N] [--find TEXT] [--fail] [--expect TEXT] [--download DIR] [--save FILE] [--ca-file PEM] http[s]://host/path
+steps: click TEXT | fill FIELD=VALUE | press Enter | upload FIELD=PATH | open URL | wait TEXT";
+/// The most that is read of one reply, without and with --download.
+const MAX_REPLY: u64 = 4 << 20;
+const MAX_DOWNLOAD: u64 = 32 << 20;
+static MOST_REPLY: AtomicU64 = AtomicU64::new(MAX_REPLY);
+/// The largest file that a step uploads.
+const MAX_UPLOAD: u64 = 16 << 20;
+const MAX_STEPS: usize = 50;
+/// The most bytes of what came of the steps, and of the --log lines, in one call.
+const MAX_RESULTS: usize = 2500;
+const MAX_LOG: usize = 4000;
 const MAX_HEADERS: usize = 64 << 10;
 /// Characters of page text in one call, unless `--max` asks for another number.
 const MAX_TEXT: usize = 4000;
@@ -50,6 +64,9 @@ const MAX_REDIRECTS: u32 = 5;
 /// The longest wait for one connection or read, and for everything together.
 const STEP_SECS: u64 = 10;
 const TOTAL_SECS: u64 = 30;
+/// With steps to take, or a session: an app is slower to use than a page is to read.
+const APP_SECS: u64 = 90;
+static TOTAL: AtomicU64 = AtomicU64::new(TOTAL_SECS);
 const AGENT: &str = "scry/0.3.3 (+https://github.com/cdmx-in/scry)";
 
 struct Page {
@@ -59,20 +76,59 @@ struct Page {
     body: String,
     /// Any other text is shown as it was sent.
     is_html: bool,
-    /// The server sent less than it promised, or more than `MAX_REPLY`.
+    /// The server sent less than it promised, or more than is read.
     cut: bool,
-    #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+    #[cfg_attr(not(any(target_os = "linux", windows)), allow(dead_code))]
     home: Option<Home>,
+    /// Whether the certificate went unchecked.
+    unchecked: bool,
 }
 
 /// The one address that a page's scripts may reach though Scry refuses it: the one that the page itself
 /// came from, when --allow-private was needed for that.
-#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+#[cfg_attr(not(any(target_os = "linux", windows)), allow(dead_code))]
 #[derive(Clone)]
 struct Home {
     https: bool,
     authority: String,
     address: SocketAddr,
+}
+
+/// A scheme with a host and a port.
+#[derive(Clone, Default)]
+struct Origin {
+    https: bool,
+    authority: String,
+}
+
+/// One step of --do.
+struct Step {
+    kind: String,
+    target: String,
+    /// What to fill in, or the bytes of the file to upload.
+    value: Vec<u8>,
+    name: String,
+    mime: String,
+}
+
+/// What the flags say about using a page, and what is kept while doing so.
+#[derive(Default)]
+struct Session {
+    /// With --do or --session.
+    app: bool,
+    jar: web::Jar,
+    /// The origin that was typed, and those of --allow.
+    typed: Origin,
+    allow: Vec<Origin>,
+    insecure: bool,
+    /// The folder for the files that a page hands out, or empty.
+    download: String,
+    steps: Vec<Step>,
+}
+
+/// How long everything may take.
+fn total_secs() -> u64 {
+    TOTAL.load(Ordering::Relaxed)
 }
 
 /// What became of the page's scripts.
@@ -83,6 +139,15 @@ struct Scripts {
     note: String,
     /// Where one wanted to go instead, or nothing. This is from the page.
     goes: String,
+    /// The address that the page shows after the steps, or nothing. This is from the page.
+    at: String,
+    /// What came of the steps and of what the page handed out, and the --log lines. Partly from the page.
+    results: String,
+    log: String,
+    /// The page to be opened in a browser.
+    snapshot: String,
+    /// The number of the step that could not be done, or 0.
+    failed: u32,
 }
 
 struct View {
@@ -223,7 +288,7 @@ fn split_url(url: &str) -> Result<Target, String> {
 
 /// How long the next step may take.
 fn time_left(started: Instant) -> Result<Duration, String> {
-    match Duration::from_secs(TOTAL_SECS).checked_sub(started.elapsed()) {
+    match Duration::from_secs(total_secs()).checked_sub(started.elapsed()) {
         Some(left) if left.as_millis() > 0 => Ok(left.min(Duration::from_secs(STEP_SECS))),
         _ => Err("the server is too slow".to_string()),
     }
@@ -368,7 +433,7 @@ struct Reply {
     body: Vec<u8>,
     cut: bool,
     /// Whether the connection is free for another request.
-    #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+    #[cfg_attr(not(any(target_os = "linux", windows)), allow(dead_code))]
     free: bool,
 }
 
@@ -415,8 +480,9 @@ fn stays_open(head: &str) -> bool {
     head.starts_with("HTTP/1.1 ") && lengths < 2 && !head.lines().any(closes)
 }
 
-/// Reads one reply. `stays` says that the server was asked to leave the connection open after it.
-fn read_reply(conn: &mut Conn, stays: bool, started: Instant) -> Result<Reply, String> {
+/// Reads one reply. `stays` says that the server was asked to leave the connection open after it, and
+/// `bare` that no body comes.
+fn read_reply(conn: &mut Conn, stays: bool, bare: bool, started: Instant) -> Result<Reply, String> {
     let mut reply = Vec::new();
     let mut chunk = [0; 16384];
     // Where the body starts, and where it ends if the server said.
@@ -430,7 +496,7 @@ fn read_reply(conn: &mut Conn, stays: bool, started: Instant) -> Result<Reply, S
     let mut whole = false;
     let mut cut = false;
     loop {
-        if reply.len() >= MAX_REPLY {
+        if reply.len() as u64 >= MOST_REPLY.load(Ordering::Relaxed) {
             cut = true;
             break;
         }
@@ -464,7 +530,7 @@ fn read_reply(conn: &mut Conn, stays: bool, started: Instant) -> Result<Reply, S
                 // A chunked reply says itself where it ends.
                 let length = header(&head, "content-length").filter(|_| !chunked).and_then(|v| v.parse::<usize>().ok());
                 end = length.map(|length| length.saturating_add(at + 4));
-                if matches!(status, 204 | 304) {
+                if bare || matches!(status, 204 | 304) {
                     // These have no body, and need not say so.
                     (chunked, end) = (false, Some(at + 4));
                 }
@@ -577,17 +643,25 @@ fn quoted(text: &str) -> String {
     escape(text).chars().take(MAX_QUOTE).collect()
 }
 
-/// Sends one GET over `conn`, with the header lines `lines`, and reads the reply. With `stays` it asks the
-/// server to leave the connection open after that, which takes HTTP/1.1, where servers say where a reply ends.
-/// HTTP/1.0 asks for a body that is not chunked, though some servers send chunks anyway.
-fn exchange(conn: &mut Conn, target: &Target, lines: &str, stays: bool, started: Instant) -> Result<Reply, String> {
+/// Sends one request over `conn`, with the header lines `lines`, and reads the reply. With `stays` it asks
+/// the server to leave the connection open after that, which takes HTTP/1.1, where servers say where a reply
+/// ends. HTTP/1.0 asks for a body that is not chunked, though some servers send chunks anyway.
+fn exchange(conn: &mut Conn, method: &str, target: &Target, lines: &str, body: &[u8], stays: bool, started: Instant) -> Result<Reply, String> {
     let (version, connection) = if stays { ("1.1", "keep-alive") } else { ("1.0", "close") };
-    let request = format!(
-        "GET {} HTTP/{version}\r\nHost: {}\r\nUser-Agent: {AGENT}\r\n{lines}Accept-Encoding: identity\r\nConnection: {connection}\r\n\r\n",
+    let length = if method == "GET" || method == "HEAD" { String::new() } else { format!("Content-Length: {}\r\n", body.len()) };
+    let mut request = format!(
+        "{method} {} HTTP/{version}\r\nHost: {}\r\nUser-Agent: {AGENT}\r\n{lines}{length}Accept-Encoding: identity\r\nConnection: {connection}\r\n\r\n",
         target.path, target.host
-    );
-    conn.send(request.as_bytes(), time_left(started)?)?;
-    read_reply(conn, stays, started)
+    )
+    .into_bytes();
+    request.extend_from_slice(body);
+    conn.send(&request, time_left(started)?)?;
+    // A reply to HEAD names the length of a body that does not come.
+    let mut reply = read_reply(conn, stays, method == "HEAD", started)?;
+    if method == "HEAD" {
+        reply.free = false;
+    }
+    Ok(reply)
 }
 
 /// The status in the first line of a reply.
@@ -598,7 +672,7 @@ fn status_of(head: &str) -> Result<u32, String> {
     Ok(head.split_whitespace().nth(1).and_then(|s| s.parse::<u32>().ok()).unwrap_or(0))
 }
 
-fn fetch(start: &str, allow_private: bool, ca_file: &str, started: Instant) -> Result<Page, String> {
+fn fetch(start: &str, allow_private: bool, ca_file: &str, session: &mut Session, started: Instant) -> Result<Page, String> {
     let asked_private = allow_private;
     let mut url = start.to_string();
     let mut allow_private = allow_private;
@@ -611,10 +685,26 @@ fn fetch(start: &str, allow_private: bool, ca_file: &str, started: Instant) -> R
         // --allow-private is for the address that was typed. A public server cannot send us inside.
         allow_private &= !is_public(server);
         sender = Some(server);
-        let mut conn = Conn::new(socket, target.https, &target.name, ca_file, None, time_left(started)?)?;
-        let reply = exchange(&mut conn, &target, "Accept: text/html,text/plain;q=0.9,*/*;q=0.1\r\n", false, started)?;
+        // Only inside, where --allow-private let us go, may a certificate go unchecked.
+        let unchecked = session.insecure && target.https && is_refused(server);
+        let mut conn = Conn::new(socket, target.https, &target.name, ca_file, unchecked, None, time_left(started)?)?;
+        let mut lines = "Accept: text/html,text/plain;q=0.9,*/*;q=0.1\r\n".to_string();
+        let path = target.path.split('?').next().unwrap_or("/");
+        let place = web::Place { https: target.https, host: &target.name, path };
+        if session.app {
+            let cookies = session.jar.cookies(&place, false);
+            if !cookies.is_empty() {
+                lines.push_str(&format!("Cookie: {cookies}\r\n"));
+            }
+        }
+        let reply = exchange(&mut conn, "GET", &target, &lines, &[], false, started)?;
         let head = reply.head.as_str();
         let status = status_of(head)?;
+        if session.app {
+            for line in head.lines().skip(1).filter_map(|line| value_of(line, "set-cookie")) {
+                session.jar.take(line, &place, false);
+            }
+        }
         if matches!(status, 301 | 302 | 303 | 307 | 308) {
             let Some(next) = header(head, "location") else {
                 return Err("a redirect without a location".to_string());
@@ -645,21 +735,35 @@ fn fetch(start: &str, allow_private: bool, ca_file: &str, started: Instant) -> R
         }
         // Of two types the last one counts, as in browsers.
         let kind = head.lines().skip(1).filter_map(|line| value_of(line, "content-type")).last();
-        if let Some(kind) = kind.filter(|kind| !is_text(kind)) {
-            return Err(format!("not a text page ({})", quoted(kind)));
-        }
-        if reply.body.contains(&0) {
+        let disposition = header(head, "content-disposition").unwrap_or("");
+        let is_binary = kind.is_some_and(|kind| !is_text(kind)) || reply.body.contains(&0);
+        let attached = disposition.trim().to_ascii_lowercase().starts_with("attachment");
+        let mut body = String::from_utf8_lossy(&reply.body).into_owned();
+        let mut saved = false;
+        if (is_binary || attached) && !session.download.is_empty() && (200..300).contains(&status) {
+            if reply.cut {
+                return Err("the file is too long, or came only in part".to_string());
+            }
+            let mut name = web::file_name(disposition);
+            if name.is_empty() {
+                name = path.rsplit('/').next().unwrap_or("").to_string();
+            }
+            let file = web::save_download(&session.download, &name, &reply.body)?;
+            body = format!("saved {} bytes to {file}\n", reply.body.len());
+            saved = true;
+        } else if let Some(kind) = kind.filter(|kind| !is_text(kind)) {
+            return Err(format!("not a text page ({}): --download DIR saves it", quoted(kind)));
+        } else if is_binary {
             return Err("not a text page (it holds binary data)".to_string());
         }
-        let mut body = String::from_utf8_lossy(&reply.body).into_owned();
         // One kind of line end, as in HTML parsers.
         if body.contains('\r') {
             body = body.replace("\r\n", "\n").replace('\r', "\n");
         }
         // A page that does not say what it is counts as HTML.
-        let is_html = kind.map_or(true, is_html);
+        let is_html = !saved && kind.map_or(true, is_html);
         let home = (asked_private && is_refused(server)).then(|| Home { https: target.https, authority: target.authority.clone(), address });
-        return Ok(Page { status, url, body, is_html, cut: reply.cut, home });
+        return Ok(Page { status, url, body, is_html, cut: reply.cut, home, unchecked });
     }
     Err("too many redirects".to_string())
 }
@@ -1161,6 +1265,7 @@ fn shell_safe(url: &str) -> String {
 /// Which part of the page to print.
 struct Want {
     show_links: bool,
+    log: bool,
     /// Not its text, but what `metadata` makes of it.
     meta: bool,
     from: Option<usize>,
@@ -1236,6 +1341,25 @@ fn parts_of(full: &str, start: usize, max: usize, skip: &[(usize, usize)]) -> Ve
     parts
 }
 
+/// The lines of `text`, each indented, and safe to print: at most `most` bytes, the last ones if there are
+/// more.
+fn lines_of(text: &str, most: usize) -> String {
+    let mut kept: Vec<String> = Vec::new();
+    let mut length = 0;
+    for line in text.lines().rev().filter(|line| !line.is_empty()) {
+        let mut safe = "  ".to_string();
+        push_text(&mut safe, line, Style::Flow);
+        safe.push('\n');
+        if length + safe.len() > most {
+            kept.push("  (earlier lines left out)\n".to_string());
+            break;
+        }
+        length += safe.len();
+        kept.push(safe);
+    }
+    kept.into_iter().rev().collect()
+}
+
 /// What is printed. Its length is bounded, whatever the page holds.
 fn report(asked: &str, page: &Page, view: &View, scripts: &Scripts, mark: &str, want: &Want) -> String {
     let full = view.text.trim_end();
@@ -1301,12 +1425,25 @@ fn report(asked: &str, page: &Page, view: &View, scripts: &Scripts, mark: &str, 
         String::new()
     };
     // Only what the caller typed, and what Scry says itself, goes outside the fence.
-    let mut out = format!("{} {asked}{kind_note}{menu_note}\n--- page text, untrusted · {mark}\n", page.status);
+    let cert_note = if page.unchecked { " · certificate not checked" } else { "" };
+    let mut out = format!("{} {asked}{kind_note}{menu_note}{cert_note}\n--- page text, untrusted · {mark}\n", page.status);
     if page.url != asked {
         out.push_str(&format!("[{mark}] redirected to {}\n", shell_safe(page.url.split('#').next().unwrap_or(""))));
     }
     if !scripts.goes.is_empty() {
         out.push_str(&format!("[{mark}] a script wanted to go to {}, which scry did not do\n", shell_safe(&escape(&scripts.goes))));
+    }
+    if scripts.failed > 0 {
+        out.push_str(&format!("[{mark}] step {} could not be done, and no step after it was taken\n", scripts.failed));
+    }
+    if !scripts.at.is_empty() {
+        out.push_str(&format!("[{mark}] now at {}\n", shell_safe(&escape(&scripts.at))));
+    }
+    // These lines hold words of the page, so none starts like a note of Scry's own.
+    let results = lines_of(&scripts.results, MAX_RESULTS);
+    out.push_str(&results);
+    if !results.is_empty() {
+        out.push_str(&format!("[{mark}] the page then:\n"));
     }
     out.push_str(&start_note);
     out.push_str(&format!("{text}\n"));
@@ -1329,6 +1466,11 @@ fn report(asked: &str, page: &Page, view: &View, scripts: &Scripts, mark: &str, 
     if page.cut {
         out.push_str(&format!("[{mark}] the reply was cut short, so the page may be incomplete\n"));
     }
+    let log = if want.log { lines_of(&scripts.log, MAX_LOG) } else { String::new() };
+    if want.log {
+        out.push_str(&format!("[{mark}] requests and console:\n"));
+        out.push_str(if log.is_empty() { "  (none)\n" } else { &log });
+    }
     if want.show_links {
         // A link is listed with the part that its "{" is in, so that a number cut in two between parts
         // is not lost.
@@ -1338,7 +1480,7 @@ fn report(asked: &str, page: &Page, view: &View, scripts: &Scripts, mark: &str, 
             .filter_map(|at| Some((at, link_number(&full[at..], view.links.len())?.0)))
             .collect();
         let base = base_of(page, view);
-        let most_links = MAX_LINK_LIST.max(want.max / 2).min(MAX_BYTES - text.len());
+        let most_links = MAX_LINK_LIST.max(want.max / 2).min(MAX_BYTES.saturating_sub(text.len() + results.len() + log.len()));
         let mut listed = 0;
         for (index, &(at, number)) in shown.iter().enumerate() {
             let Some(link) = view.links.get(number.wrapping_sub(1)) else {
@@ -1375,38 +1517,148 @@ fn print(text: &str) -> Result<(), String> {
     }
 }
 
-/// Runs the scripts of `page` and puts what they made of it in `view`. `part` is as for `render`.
-#[cfg(target_os = "linux")]
-fn run_scripts(page: &Page, part: &str, view: &mut View, ca_file: &str, started: Instant) -> Result<Scripts, String> {
-    if !view.has_script {
-        return Ok(Scripts { ran: false, note: "the page has none".to_string(), goes: String::new() });
+impl Scripts {
+    fn none(note: &str) -> Scripts {
+        Scripts {
+            ran: false, note: note.to_string(), goes: String::new(), at: String::new(), results: String::new(), log: String::new(),
+            snapshot: String::new(), failed: 0,
+        }
     }
-    let js::Outcome { html, mut note, goes } = js::run(&page.url, &page.body, &page.home, ca_file, started)?;
+}
+
+/// Runs the scripts of `page`, takes the steps, and puts what came of it in `view`. `part` is as for
+/// `render`.
+#[cfg(any(target_os = "linux", windows))]
+fn run_scripts(page: &mut Page, part: &str, view: &mut View, ca_file: &str, session: &mut Session, started: Instant) -> Result<Scripts, String> {
+    let stepped = !session.steps.is_empty();
+    if !view.has_script && !stepped {
+        return Ok(Scripts::none("the page has none"));
+    }
+    let js::Outcome { html, mut note, goes, at, status, results, log, snapshot, failed } =
+        js::run(&page.url, &page.body, page.status, &page.home, ca_file, started, session)?;
+    let mut scripts = Scripts { ran: false, note: String::new(), goes, at, results, log, snapshot, failed };
     let Some(html) = html else {
         note.push_str(", so this is the page without them");
-        return Ok(Scripts { ran: false, note, goes });
+        scripts.note = note;
+        return Ok(scripts);
     };
     let length = |view: &View| view.text.trim().chars().count();
     let made = render(&html, part);
     let (before, after) = (length(view), length(&made));
-    // They failed, whatever they say of themselves.
-    if before >= LITTLE_TEXT && after < before / 4 {
+    // They failed, whatever they say of themselves. After steps, or on another page, less text is no sign.
+    if !stepped && scripts.at.is_empty() && before >= LITTLE_TEXT && after < before / 4 {
         note.push_str("; they took most of its text away, so this is the page without them");
-        return Ok(Scripts { ran: false, note, goes });
+        scripts.note = note;
+        return Ok(scripts);
     }
-    if after < LITTLE_TEXT {
+    if after < LITTLE_TEXT && !stepped {
         note.push_str("; there is almost no text even so");
     }
     *view = made;
-    Ok(Scripts { ran: true, note, goes })
+    page.status = status;
+    scripts.ran = true;
+    scripts.note = note;
+    Ok(scripts)
+}
+
+/// The Content-Type of a file by the end of its name.
+fn mime_of(name: &str) -> &'static str {
+    let end = name.rsplit('.').next().unwrap_or("").to_ascii_lowercase();
+    match end.as_str() {
+        "txt" | "log" => "text/plain",
+        "csv" => "text/csv",
+        "htm" | "html" => "text/html",
+        "json" => "application/json",
+        "xml" => "application/xml",
+        "pdf" => "application/pdf",
+        "png" => "image/png",
+        "jpg" | "jpeg" => "image/jpeg",
+        "gif" => "image/gif",
+        "svg" => "image/svg+xml",
+        "webp" => "image/webp",
+        "zip" => "application/zip",
+        "doc" => "application/msword",
+        "docx" => "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
+        "xls" => "application/vnd.ms-excel",
+        "xlsx" => "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+        _ => "application/octet-stream",
+    }
+}
+
+/// `FIELD=VALUE`, split at the first "=" that is not inside brackets, as in `input[name=q]=text`.
+fn field_and_value(text: &str) -> Option<(&str, &str)> {
+    let mut open = 0u32;
+    for (at, c) in text.char_indices() {
+        match c {
+            '[' => open += 1,
+            ']' => open = open.saturating_sub(1),
+            '=' if open == 0 => {
+                let (field, value) = (&text[..at], &text[at + 1..]);
+                // "Email = a@b.c" is written with the spaces for the eye.
+                let value = if field.ends_with(' ') { value.strip_prefix(' ').unwrap_or(value) } else { value };
+                return Some((field.trim(), value));
+            }
+            _ => {}
+        }
+    }
+    None
+}
+
+/// A step as --do says it.
+fn step_of(text: &str) -> Result<Step, String> {
+    let text = text.trim_start();
+    let (kind, rest) = text.split_once(char::is_whitespace).unwrap_or((text, ""));
+    let rest = rest.trim_start();
+    let mut step = Step { kind: kind.to_string(), target: rest.trim_end().to_string(), value: Vec::new(), name: String::new(), mime: String::new() };
+    let wrong = || format!("a step is click TEXT, fill FIELD=VALUE, press KEY, upload FIELD=PATH, open URL or wait TEXT, not \"{}\"", quoted(kind));
+    match kind {
+        "click" | "press" | "open" | "wait" if !step.target.is_empty() => {}
+        "fill" => {
+            let (field, value) = field_and_value(rest).ok_or_else(wrong)?;
+            step.target = field.to_string();
+            // A password need not stand on the command line. Only variables of Scry's own are read, so that
+            // a step cannot be made to give away another secret.
+            let value = match value.strip_prefix("env:").filter(|name| name.starts_with("SCRY_")) {
+                Some(name) => std::env::var(name).map_err(|_| format!("the variable {} is not set", quoted(name)))?,
+                None => value.to_string(),
+            };
+            step.value = value.into_bytes();
+        }
+        "upload" => {
+            let (field, path) = field_and_value(rest).ok_or_else(wrong)?;
+            step.target = field.to_string();
+            let file = std::fs::File::open(path).map_err(|e| format!("cannot read the file to upload: {e}"))?;
+            io::Read::read_to_end(&mut io::Read::take(file, MAX_UPLOAD + 1), &mut step.value).map_err(|e| format!("cannot read the file to upload: {e}"))?;
+            if step.value.len() as u64 > MAX_UPLOAD {
+                return Err("the file to upload is too large".to_string());
+            }
+            step.name = std::path::Path::new(path).file_name().map_or_else(|| "file".to_string(), |name| name.to_string_lossy().into_owned());
+            step.mime = mime_of(&step.name).to_string();
+        }
+        _ => return Err(wrong()),
+    }
+    if step.target.is_empty() {
+        return Err(wrong());
+    }
+    Ok(step)
+}
+
+/// The origin that a URL of --allow, or the one that was typed, is of.
+fn origin_of(url: &str) -> Result<Origin, String> {
+    let target = split_url(url)?;
+    Ok(Origin { https: target.https, authority: target.authority })
 }
 
 fn run() -> Result<(), String> {
-    let usage = "usage: scry [--js] [--allow-private] [--links] [--meta] [--from N] [--max N] [--find TEXT] [--fail] [--expect TEXT] [--ca-file PEM] http[s]://host/path";
+    let usage = USAGE;
     let started = Instant::now();
     let mut with_scripts = false;
     let mut allow_private = false;
-    let mut want = Want { show_links: false, meta: false, from: None, max: MAX_TEXT, find: String::new() };
+    let mut want = Want { show_links: false, log: false, meta: false, from: None, max: MAX_TEXT, find: String::new() };
+    let mut session = Session::default();
+    // The session file, and the file for the page as it is at the end. Empty without the flag.
+    let mut session_file = String::new();
+    let mut save = String::new();
     // What makes a page that was read count as a failure.
     let mut fail = false;
     let mut expect = String::new();
@@ -1425,19 +1677,27 @@ fn run() -> Result<(), String> {
             "--max" => {
                 want.max = argument.parse::<usize>().ok().filter(|max| (LEAST_TEXT..=MOST_TEXT).contains(max)).ok_or_else(|| usage.to_string())?
             }
-            "--find" | "--expect" if argument.trim().is_empty() => return Err(usage.to_string()),
+            "--find" | "--expect" | "--session" | "--download" | "--save" if argument.trim().is_empty() => return Err(usage.to_string()),
+            "--do" if session.steps.len() < MAX_STEPS => session.steps.push(step_of(&argument)?),
+            "--do" => return Err("too many steps".to_string()),
+            "--allow" => session.allow.push(origin_of(&argument)?),
+            "--session" => session_file = argument.clone(),
+            "--download" => session.download = argument.clone(),
+            "--save" => save = argument.clone(),
             "--find" => want.find = argument.clone(),
             "--expect" => expect = argument.clone(),
             "--ca-file" => ca_file = Some(argument.clone()),
             _ => match argument.as_str() {
                 "--help" => return print(&format!("{usage}\n")),
-                "--js" if cfg!(not(target_os = "linux")) => return Err("--js is not supported on this system, only on Linux".to_string()),
+                "--js" | "--do" if cfg!(not(any(target_os = "linux", windows))) => return Err("--js and --do work on Linux and Windows only".to_string()),
                 "--js" => with_scripts = true,
                 "--allow-private" => allow_private = true,
                 "--links" => want.show_links = true,
                 "--meta" => want.meta = true,
+                "--log" => want.log = true,
+                "--insecure" => session.insecure = true,
                 "--fail" => fail = true,
-                "--from" | "--max" | "--find" | "--expect" | "--ca-file" => {
+                "--from" | "--max" | "--find" | "--expect" | "--ca-file" | "--do" | "--allow" | "--session" | "--download" | "--save" => {
                     flag = argument.clone();
                     continue;
                 }
@@ -1457,15 +1717,37 @@ fn run() -> Result<(), String> {
         Err(VarError::NotUnicode(_)) => return Err("SCRY_CA_FILE is not UTF-8".to_string()),
     };
 
-    let page = fetch(&url, allow_private, &ca_file, started)?;
+    with_scripts |= !session.steps.is_empty();
+    session.app = !session.steps.is_empty() || !session_file.is_empty();
+    if session.app {
+        TOTAL.store(APP_SECS, Ordering::Relaxed);
+    }
+    if !session.download.is_empty() {
+        MOST_REPLY.store(MAX_DOWNLOAD, Ordering::Relaxed);
+    }
+    session.typed = origin_of(&url)?;
+    if !session_file.is_empty() {
+        session.jar = web::Jar::load(&session_file)?;
+    }
+
+    let mut page = fetch(&url, allow_private, &ca_file, &mut session, started)?;
     let part = shell_safe(&escape(page.url.split_once('#').map_or("", |(_, part)| part)));
     let mut view = if page.is_html { render(&page.body, &part) } else { plain(&page.body) };
-    let mut scripts = Scripts { ran: false, note: String::new(), goes: String::new() };
+    let mut scripts = Scripts::none("");
     if with_scripts && page.is_html {
-        #[cfg(target_os = "linux")]
+        #[cfg(any(target_os = "linux", windows))]
         {
-            scripts = run_scripts(&page, &part, &mut view, &ca_file, started)?;
+            scripts = run_scripts(&mut page, &part, &mut view, &ca_file, &mut session, started)?;
         }
+    } else if !session.steps.is_empty() {
+        return Err("--do needs an HTML page".to_string());
+    }
+    if !session_file.is_empty() {
+        session.jar.save(&session_file)?;
+    }
+    if !save.is_empty() {
+        let shown = if scripts.snapshot.is_empty() { &page.body } else { &scripts.snapshot };
+        std::fs::write(&save, shown).map_err(|e| format!("cannot write the file of --save: {e}"))?;
     }
     if want.meta && page.is_html {
         // In place of the text, so that --from, --max, --find and --expect work on it.
@@ -1475,6 +1757,9 @@ fn run() -> Result<(), String> {
     }
     let mark = nonce().map_err(|e| format!("no random mark: {e}"))?;
     print(&report(&url, &page, &view, &scripts, &mark, &want))?;
+    if scripts.failed > 0 {
+        return Err(format!("step {} could not be done", scripts.failed));
+    }
     if fail && !(200..400).contains(&page.status) {
         return Err(format!("the status is {}", page.status));
     }
@@ -1486,7 +1771,7 @@ fn run() -> Result<(), String> {
 
 fn main() -> ExitCode {
     // As the process that runs a page's scripts, or to try its jail. No other thread may have started.
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", windows))]
     match std::env::args_os().nth(1) {
         Some(first) if first == "--js-worker" => js::serve(false),
         Some(first) if first == "--js-jail-test" => js::serve(true),
@@ -1494,7 +1779,11 @@ fn main() -> ExitCode {
     }
     // A name lookup has no time limit of its own, so this ends the program if nothing else has.
     std::thread::spawn(|| {
-        std::thread::sleep(Duration::from_secs(TOTAL_SECS + 5));
+        let started = Instant::now();
+        // The flags, which are read later, may give more time.
+        while started.elapsed() < Duration::from_secs(total_secs() + 5) {
+            std::thread::sleep(Duration::from_secs(1));
+        }
         let _ = writeln!(io::stderr(), "scry: the server is too slow");
         std::process::exit(1);
     });

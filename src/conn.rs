@@ -15,13 +15,13 @@ mod tls;
 use scry_tls as tls;
 #[cfg(feature = "cargo")]
 use tls::open_socket as open;
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", windows))]
 use tls::is_read;
 use tls::{Tls, error, is_open, receive, send};
 
 #[cfg(not(feature = "cargo"))]
-fn open(socket: &TcpStream, host: &str, ca_file: &str, millis: u64) -> Tls {
-    tls::open(std::os::fd::AsRawFd::as_raw_fd(socket), host, ca_file, millis)
+fn open(socket: &TcpStream, host: &str, ca_file: &str, insecure: bool, millis: u64) -> Tls {
+    tls::open(std::os::fd::AsRawFd::as_raw_fd(socket), host, ca_file, insecure, millis)
 }
 
 const SLOW: &str = "the server is too slow";
@@ -34,7 +34,6 @@ pub struct Conn {
     /// Whether the server has said anything since the last request.
     heard: bool,
     /// Whether it closed the connection instead.
-    #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
     gone: bool,
 }
 
@@ -51,12 +50,12 @@ fn millis(left: Duration) -> u64 {
 }
 
 impl Conn {
-    /// Starts TLS on `socket` if `https`, checking the certificate against `host`.
+    /// Starts TLS on `socket` if `https`, checking the certificate against `host`, unless `insecure`.
     pub fn new(
-        socket: TcpStream, https: bool, host: &str, ca_file: &str, allowance: Option<Arc<AtomicI64>>, left: Duration,
+        socket: TcpStream, https: bool, host: &str, ca_file: &str, insecure: bool, allowance: Option<Arc<AtomicI64>>, left: Duration,
     ) -> Result<Conn, String> {
         let tls = if https {
-            let tls = open(&socket, host, ca_file, millis(left));
+            let tls = open(&socket, host, ca_file, insecure, millis(left));
             if !is_open(&tls) {
                 return Err(format!("cannot connect securely: {}", error(&tls)));
             }
@@ -69,7 +68,7 @@ impl Conn {
 
     /// Whether the connection can take another request: it is open, and nothing has come since the last
     /// reply ended. What no request asked for would be taken for the next reply.
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", windows))]
     pub fn is_quiet(&self) -> bool {
         if self.tls.as_ref().is_some_and(|tls| !is_read(tls)) || self.socket.set_nonblocking(true).is_err() {
             return false;
@@ -80,7 +79,7 @@ impl Conn {
 
     /// Whether the last request failed because the server closed the connection without a word, as it may
     /// one that it had kept open. Then it has most likely not looked at the request.
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", windows))]
     pub fn is_gone(&self) -> bool {
         self.gone
     }

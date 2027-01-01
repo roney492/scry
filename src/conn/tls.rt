@@ -6,7 +6,7 @@
 extern "Rust" {
     pub type Tls: Drop + Send;
 
-    pub fn open(fd: i32, host: &str, ca_file: &str, millis: u64) -> Tls;
+    pub fn open(fd: i32, host: &str, ca_file: &str, insecure: bool, millis: u64) -> Tls;
     pub fn is_open(tls: &Tls) -> bool;
     pub fn error(tls: &Tls) -> &str;
     pub fn send(tls: &mut Tls, data: &[u8], millis: u64) -> bool;

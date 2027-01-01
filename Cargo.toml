@@ -18,7 +18,7 @@ cargo = []
 [dependencies]
 scry_tls = { path = "tls" }
 
-[target.'cfg(target_os = "linux")'.dependencies]
+[target.'cfg(any(target_os = "linux", windows))'.dependencies]
 scry_js = { path = "js" }
 
 [lints.rust]

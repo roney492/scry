@@ -224,6 +224,10 @@ refused "an unknown authority is refused" "not from a trusted authority" --allow
 refused "also after a redirect" "not from a trusted authority" --allow-private "$base/to?$secure/index.html"
 untrusted "a certificate for another name" "for another name" "https://127.0.0.1:$wrong/index.html"
 untrusted "an expired certificate" "has expired" "https://127.0.0.1:$expired/index.html"
+unchecked=$(run --insecure "https://127.0.0.1:$expired/index.html")
+has "--insecure reads past that, on this machine" "Fish & chips" "$unchecked"
+has "and says so in the first line" "certificate not checked" "$(head -1 <<< "$unchecked")"
+refused "--insecure alone opens no private address" "private address" --insecure "https://127.0.0.1:$expired/index.html"
 refused "a certificate file that is not there" "cannot read the certificate file" \
   --allow-private --ca-file "$pki/none.pem" "$secure/index.html"
 has "SCRY_CA_FILE is as good as --ca-file" "Fish & chips" "$(SCRY_CA_FILE=$pki/ca.pem run "$secure/index.html")"
@@ -374,6 +378,46 @@ if [ -z "$windows" ]; then
   has "https: --js" "Plums cost three" "$page"
   has "https: the scripts' own requests" $'\napple{#1}\n' "$page"
 fi
+
+# An app that is used: steps, a sign-in with a password and a code, a session, files. The app is made up,
+# and server.py is what it talks to.
+export SCRY_PASSWORD="correct horse"
+sign_in=(--do "fill Email=dana@example.com" --do "fill Password=env:SCRY_PASSWORD" --do "click Sign in"
+  --do "fill Code=123456" --do "click Verify")
+kept=$pki/session shots=$pki/downloads
+page=$(run "${sign_in[@]}" --session "$kept" --log "$base/app/login.html")
+has "app: a password and a code sign in" "step 5, click Verify: done" "$page"
+has "app: the list of the next page shows its rows" "A-1003" "$page"
+has "app: and where that is" "now at $base/app/list.html" "$page"
+has "app: --log shows what was sent" "POST $base/api/otp: 200" "$page"
+has "app: and what failed" "could not load the total 500" "$page"
+hasnt "app: and no password" "correct horse" "$page"
+page=$(run --session "$kept" "$base/app/list.html")
+has "app: a session is kept for the next call" "3 orders" "$page"
+hasnt "app: what a class hides is left out" "hidden by a class" "$page"
+page=$(run --session "$kept" --do "fill Status=Late" --do "click A-1002 >> Approve" "$base/app/list.html")
+has "app: a choice in a list, and a button of one row" "approved" "$page"
+has "app: and only the rows of that choice" "1 orders" "$page"
+page=$(run --session "$kept" --download "$shots" --do "click Export CSV" --do "click Receipt PDF" --do "click Download notes" \
+  "$base/app/list.html")
+has "app: a file that a link gives" "A-1003,Sam Okafor" "$(cat "$shots/orders.csv" 2>&1)"
+has "app: a file that is not text" "%PDF-1.4" "$(head -c 8 "$shots/receipt.pdf" 2>&1)"
+has "app: a file that a script makes, under a safe name" "notes:" "$(cat "$shots/notes.txt" 2>&1)"
+page=$(run --session "$kept" --do "click Clear" "$base/app/list.html")
+has "app: a click that fails in the page is told of" "script error" "$page"
+refused "app: a form with a required field empty is not sent" '"customer" is required' \
+  --allow-private --do "click Save order" "$base/app/edit.html"
+printf 'id,qty\n1,2\n' > "$site/upload.csv"
+page=$(run --do "fill Customer=Noa" --do "fill Quantity=3" --do "fill Plan=Professional" --do "click Courier" --do "click Urgent" \
+  --do "fill Note=שלום" --do "fill Comments=looks good" --do "click Help" --do "click Close" \
+  --do "upload Attachment=$site/upload.csv" --do "click Save order" --save "$pki/shot.html" "$base/app/edit.html")
+has "app: a form with a file is sent and followed" "now at $base/app/saved" "$page"
+for field in "action = save" "attachment = upload.csv (11 bytes, sum 762)" "customer = Noa" "delivery = courier" \
+  "note = שלום" "plan = pro" "quantity = 3" "source = form-page" "urgent = on" "flash: saved"; do
+  has "app: sent $field" "$field" "$page"
+done
+has "app: --save writes the page to look at" "customer = Noa" "$(cat "$pki/shot.html" 2>&1)"
+has "app: which runs no script" "script-src 'none'" "$(cat "$pki/shot.html" 2>&1)"
 
 # Skipped elements and named entities
 skipped=$(run "$base/skipped.html")
@@ -663,7 +707,11 @@ cmp "$here/expected.txt" "$site.out" && ok "the output is that of the proof-chec
 # namespace of its own, which needs root. Windows has none: see public.sh.
 own='import socket; socket.create_server(("93.184.216.34", 0))'
 if [ -n "$windows" ]; then
-  refused "--js" "--js is not supported on this system, only on Linux" --js --allow-private "$base/index.html"
+  has "--js runs scripts on Windows too" "Plums cost three" "$(run --js "$base/js/app.html")"
+  # The process that runs them tries to get out of its jail.
+  tried=$(timeout 60 "$scry" --js-jail-test 2>&1 | tr -d '\r') || true
+  [ "$(grep -c ': refused$' <<< "$tried")" -ge 5 ] && ! grep -v ': refused$' <<< "$tried" &&
+    ok "the jail refuses what a script engine has no use for" || bad "the jail: $tried"
   if python3 -I -c "$own" 2> /dev/null; then
     bash "$here/public.sh" "$scry" "$here/server.py" "$site" "$pki" || failed=1
   else

@@ -209,7 +209,7 @@ has "a page with no scripts" "/base.html · js: the page has none" "$(js http://
 # A page that lacks something says so.
 : > "$log"
 page=$(js $home/lacks.html)
-lacks="run, but parts of the page may be missing: 2 requests not sent, as scry sends only GET; 1 of 2 requests failed"
+lacks="run, but parts of the page may be missing: 2 requests not sent, as scry sends only GET without --do or --session; 1 of 2 requests failed"
 lacks+="; 1 script error; scry leaves out live connections, background workers, drawings, frames, headers that its"
 has "what is missing is in the first line" "js: $lacks scripts set; there is almost no text even so" "$(head -1 <<< "$page")"
 has "the page hears of it too" "no POST" "$page"

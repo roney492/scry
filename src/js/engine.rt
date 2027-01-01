@@ -5,16 +5,30 @@
 #[rust_path = "scry_js"]
 extern "Rust" {
     pub type Js: Drop;
+    pub type Plan: Drop;
 
-    pub fn start(url: &str, html: &str, millis: u64) -> Js;
+    pub fn plan(app: bool) -> Plan;
+    pub fn plan_state(plan: &mut Plan, cookie: &str, storage: &str);
+    pub fn plan_step(plan: &mut Plan, kind: &str, target: &str, value: &[u8], name: &str, mime: &str);
+    pub fn start(url: &str, html: &str, millis: u64, plan: &Plan) -> Js;
     pub fn next(js: &mut Js) -> u32;
+    pub fn method(js: &Js) -> &str;
     pub fn url(js: &Js) -> &str;
+    pub fn head(js: &Js) -> &str;
+    pub fn body(js: &Js) -> &[u8];
+    pub fn name(js: &Js) -> &str;
+    pub fn at(js: &Js) -> &str;
+    pub fn storage(js: &Js) -> &str;
+    pub fn log(js: &Js) -> &str;
+    pub fn results(js: &Js) -> &str;
+    pub fn snapshot(js: &Js) -> &str;
+    pub fn failed(js: &Js) -> u32;
     pub fn dom(js: &Js) -> &str;
     pub fn goes(js: &Js) -> &str;
     pub fn errors(js: &Js) -> u32;
     pub fn missed(js: &Js) -> u32;
     pub fn failure(js: &Js) -> &str;
-    pub fn reply(js: &mut Js, status: u32, kind: &str, url: &str, body: &[u8]) -> bool;
+    pub fn reply(js: &mut Js, status: u32, kind: &str, url: &str, head: &str, cookie: &str, body: &[u8], binary: bool) -> bool;
     #[unconfined]
     pub fn worker(test: bool) -> !;
 }

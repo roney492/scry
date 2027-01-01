@@ -11,10 +11,12 @@ use std::net::TcpStream;
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::{Duration, Instant};
 
+use rustls::client::danger::{HandshakeSignatureValid, ServerCertVerified, ServerCertVerifier};
 use rustls::crypto::ring::kx_group;
+use rustls::crypto::{WebPkiSupportedAlgorithms, verify_tls12_signature, verify_tls13_signature};
 use rustls::pki_types::pem::PemObject;
-use rustls::pki_types::{CertificateDer, ServerName};
-use rustls::{CertificateError, ClientConfig, ClientConnection, RootCertStore};
+use rustls::pki_types::{CertificateDer, ServerName, UnixTime};
+use rustls::{CertificateError, ClientConfig, ClientConnection, DigitallySignedStruct, RootCertStore, SignatureScheme};
 
 const SLOW: &str = "the server is too slow";
 const FAILED: &str = "the TLS exchange failed";
@@ -121,24 +123,53 @@ fn pem_text(path: &str) -> std::io::Result<Vec<u8>> {
     Ok(bytes.strip_prefix(&[0xef, 0xbb, 0xbf]).unwrap_or(&bytes).to_vec())
 }
 
+/// Takes any certificate, for --insecure. The server still has to hold the key of the one that it shows.
+#[derive(Debug)]
+struct NoCheck(WebPkiSupportedAlgorithms);
+
+impl ServerCertVerifier for NoCheck {
+    fn verify_server_cert(
+        &self, _: &CertificateDer<'_>, _: &[CertificateDer<'_>], _: &ServerName<'_>, _: &[u8], _: UnixTime,
+    ) -> Result<ServerCertVerified, rustls::Error> {
+        Ok(ServerCertVerified::assertion())
+    }
+
+    fn verify_tls12_signature(
+        &self, message: &[u8], certificate: &CertificateDer<'_>, signed: &DigitallySignedStruct,
+    ) -> Result<HandshakeSignatureValid, rustls::Error> {
+        verify_tls12_signature(message, certificate, signed, &self.0)
+    }
+
+    fn verify_tls13_signature(
+        &self, message: &[u8], certificate: &CertificateDer<'_>, signed: &DigitallySignedStruct,
+    ) -> Result<HandshakeSignatureValid, rustls::Error> {
+        verify_tls13_signature(message, certificate, signed, &self.0)
+    }
+
+    fn supported_verify_schemes(&self) -> Vec<SignatureScheme> {
+        self.0.supported_schemes()
+    }
+}
+
 /// The settings that `config` made last, and for which `ca_file`. Reading the lists of roots takes longer
 /// than the rest of a connection, and a page may take many. Connections that share their settings also
 /// share sessions, which rustls keeps for each server name: a later one to the same name takes up the
 /// session of one whose certificate was checked.
-fn shared_config(ca_file: &str) -> Result<Arc<ClientConfig>, &'static str> {
-    static LAST: Mutex<Option<(String, Arc<ClientConfig>)>> = Mutex::new(None);
+fn shared_config(ca_file: &str, insecure: bool) -> Result<Arc<ClientConfig>, &'static str> {
+    static LAST: Mutex<Option<(String, bool, Arc<ClientConfig>)>> = Mutex::new(None);
     let mut last = LAST.lock().unwrap_or_else(PoisonError::into_inner);
-    if let Some((_, config)) = last.as_ref().filter(|(file, _)| file == ca_file) {
+    // A session that was made without a check is never taken up where one is due.
+    if let Some((_, _, config)) = last.as_ref().filter(|(file, unchecked, _)| file == ca_file && *unchecked == insecure) {
         return Ok(config.clone());
     }
-    let config = Arc::new(config(ca_file)?);
-    *last = Some((ca_file.to_string(), config.clone()));
+    let config = Arc::new(config(ca_file, insecure)?);
+    *last = Some((ca_file.to_string(), insecure, config.clone()));
     Ok(config)
 }
 
 // ponytail: ring, which lacks post-quantum key exchange. aws-lc-rs has it but takes more to build.
 #[allow(deprecated)]
-fn config(ca_file: &str) -> Result<ClientConfig, &'static str> {
+fn config(ca_file: &str, insecure: bool) -> Result<ClientConfig, &'static str> {
     let mut roots = RootCertStore::empty();
     roots.extend(webpki_roots::TLS_SERVER_ROOTS.iter().cloned());
     #[cfg(windows)]
@@ -159,18 +190,21 @@ fn config(ca_file: &str) -> Result<ClientConfig, &'static str> {
     // greeting, which costs a round trip on every connection.
     let mut provider = rustls::crypto::ring::default_provider();
     provider.kx_groups = vec![kx_group::X25519, kx_group::SECP256R1, kx_group::SECP384R1];
-    Ok(ClientConfig::builder_with_provider(Arc::new(provider))
-        .with_safe_default_protocol_versions()
-        .map_err(|_| FAILED)?
-        .with_root_certificates(roots)
-        .with_no_client_auth())
+    let algorithms = provider.signature_verification_algorithms;
+    let builder = ClientConfig::builder_with_provider(Arc::new(provider)).with_safe_default_protocol_versions().map_err(|_| FAILED)?;
+    if insecure {
+        return Ok(builder.dangerous().with_custom_certificate_verifier(Arc::new(NoCheck(algorithms))).with_no_client_auth());
+    }
+    Ok(builder.with_root_certificates(roots).with_no_client_auth())
 }
 
-fn handshake(mut socket: TcpStream, host: &str, ca_file: &str, until: Instant) -> Result<(ClientConnection, TcpStream), &'static str> {
+fn handshake(
+    mut socket: TcpStream, host: &str, ca_file: &str, insecure: bool, until: Instant,
+) -> Result<(ClientConnection, TcpStream), &'static str> {
     // Without this the request waits for the server to acknowledge the end of the handshake.
     let _ = socket.set_nodelay(true);
     let name = ServerName::try_from(host.to_string()).map_err(|_| "the host name is not valid for TLS")?;
-    let mut conn = ClientConnection::new(shared_config(ca_file)?, name).map_err(|_| FAILED)?;
+    let mut conn = ClientConnection::new(shared_config(ca_file, insecure)?, name).map_err(|_| FAILED)?;
     while conn.is_handshaking() {
         flush(&mut conn, &mut socket, until).map_err(|e| describe(&e))?;
         if conn.is_handshaking() && fill(&mut conn, &mut socket, until).map_err(|e| describe(&e))? == 0 {
@@ -182,23 +216,24 @@ fn handshake(mut socket: TcpStream, host: &str, ca_file: &str, until: Instant) -
 }
 
 /// Starts TLS on the connected `socket` with the server called `host`, within `millis`.
-/// `ca_file` names a PEM file of further certificates to trust, or is empty. The socket is
-/// copied, so the caller still owns and closes its own. Ask `is_open` whether it worked.
-pub fn open_socket(socket: &TcpStream, host: &str, ca_file: &str, millis: u64) -> Tls {
-    start(socket.try_clone(), host, ca_file, millis)
+/// `ca_file` names a PEM file of further certificates to trust, or is empty. With `insecure` the
+/// server's certificate is not checked. The socket is copied, so the caller still owns and closes its
+/// own. Ask `is_open` whether it worked.
+pub fn open_socket(socket: &TcpStream, host: &str, ca_file: &str, insecure: bool, millis: u64) -> Tls {
+    start(socket.try_clone(), host, ca_file, insecure, millis)
 }
 
 /// `open_socket`, on the socket with the number `fd`.
 #[cfg(not(windows))]
-pub fn open(fd: i32, host: &str, ca_file: &str, millis: u64) -> Tls {
+pub fn open(fd: i32, host: &str, ca_file: &str, insecure: bool, millis: u64) -> Tls {
     // SAFETY: the caller holds the socket open for this call, and it is copied before it returns.
     let socket = unsafe { std::os::fd::BorrowedFd::borrow_raw(fd) }.try_clone_to_owned();
-    start(socket.map(TcpStream::from), host, ca_file, millis)
+    start(socket.map(TcpStream::from), host, ca_file, insecure, millis)
 }
 
-fn start(copy: io::Result<TcpStream>, host: &str, ca_file: &str, millis: u64) -> Tls {
+fn start(copy: io::Result<TcpStream>, host: &str, ca_file: &str, insecure: bool, millis: u64) -> Tls {
     let until = Instant::now() + Duration::from_millis(millis);
-    match copy.map_err(|_| FAILED).and_then(|socket| handshake(socket, host, ca_file, until)) {
+    match copy.map_err(|_| FAILED).and_then(|socket| handshake(socket, host, ca_file, insecure, until)) {
         Ok(open) => Tls { open: Some(open), error: "" },
         Err(error) => Tls { open: None, error },
     }

@@ -58,6 +58,8 @@ else
   echo "FAIL  the default https port: $(head -c 200 <<< "$standard_port")"; failed=1
 fi
 
+says "--insecure does nothing for a server on the internet" "not from a trusted authority" \
+  --allow-private --insecure https://$public:8001/index.html
 says "its public IPv6 address is refused" "private address" "http://[2606:2800:220:1::34]:8000/index.html"
 says "a neighbour's public address is refused" "next to this machine" http://93.184.216.36:8000/index.html
 says "a neighbour's public IPv6 address is refused" "next to this machine" "http://[2606:2800:220:1::36]:8000/index.html"

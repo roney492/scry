@@ -2,7 +2,10 @@ load("@rules_rust//rust:defs.bzl", "rust_library")
 
 rust_library(
     name = "scry_js",
-    srcs = ["src/lib.rs"],
+    srcs = [
+        "src/lib.rs",
+        "src/linux.rs",
+    ],
     compile_data = ["dom/bundle.js"],
     edition = "2024",
     visibility = ["//visibility:public"],
