@@ -22,6 +22,11 @@ const say = (text) => { document.getElementById('said').textContent += `${text};
 document.addEventListener('click', (e) => { if (e.target.textContent === 'Delete') say(`delete ${e.target.closest('tr').cells?.[0]?.textContent || e.target.closest('tr').querySelector('td').textContent}`); if (e.target.textContent === 'Cancel') say('cancel'); });
 window.addEventListener('click', (e) => { if (e.target.id === 'tell') say('window'); }, true);
 const tell = document.getElementById('tell');
+// What turns up a while after the step before, as after a slow reply.
+tell.addEventListener('click', () => setTimeout(() => {
+  document.body.insertAdjacentHTML('beforeend', '<button id="late">Later</button>');
+  document.getElementById('late').addEventListener('click', () => say('came late'));
+}, 5000));
 tell.addEventListener('click', () => { null.gone = 1; });
 tell.addEventListener('click', function (e) { say(`heard on ${e.currentTarget === this ? this.id : 'the wrong one'}`); });
 document.getElementById('quiet').onsubmit = function () { say(`searched ${this.q.value}`); return false; };

@@ -428,6 +428,8 @@ has "app: a response read as a stream" "stream <!doctype; " "$page"
 page=$(run --do "click ORD-1 >> Cancel" "$base/app/records.html" || true)
 has "app: a record with no such button gets no other's" 'nothing to click says "ORD-1 >> Cancel"' "$page"
 hasnt "app: and nothing else is clicked" "cancel;" "$page"
+page=$(run --do "click Tell" --do "click Later" "$base/app/records.html")
+has "app: a button that turns up late is waited for" "came late;" "$page"
 page=$(run --do "fill Pin=1234" --do "click Peek" "$base/app/records.html" || true)
 has "app: a password is not put in an address" "would put a password in the address" "$page"
 page=$(run --do "click Send by script" "$base/app/records.html")

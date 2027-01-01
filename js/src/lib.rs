@@ -820,8 +820,8 @@ fn take_step(ctx: &Ctx<'_>, run: &mut Run, deadline: Instant) -> rquickjs::Resul
         let act: Function = globals.get("__step")?;
         let call = |act: &Function<'_>| act.call::<_, String>((kind.as_str(), target.as_str(), value.as_str(), name.as_str(), mime.as_str()));
         wrong = call(&act)?;
-        // What it is about may still be on its way.
-        if wrong.starts_with("no ") {
+        // What it is about may still be on its way: "no field says …", "nothing to click says …".
+        if wrong.starts_with("no") {
             settle(ctx, STEP_MS, deadline);
             if is_going(ctx)? {
                 run.done -= 1;
