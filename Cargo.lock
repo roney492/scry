@@ -346,6 +346,7 @@ dependencies = [
  "libc",
  "rquickjs",
  "url",
+ "windows-sys",
 ]
 
 [[package]]

@@ -180,7 +180,9 @@ fn read_bytes(from: &mut impl Read, length: usize, most: usize) -> io::Result<Ve
 }
 
 fn is_method(method: &str) -> bool {
-    !method.is_empty() && method.len() <= 16 && method.bytes().all(|b| b.is_ascii_uppercase())
+    // TRACE would echo the cookies that scripts may not read back to them, as in browsers none is sent.
+    let barred = ["TRACE", "TRACK", "CONNECT"].contains(&method);
+    !barred && !method.is_empty() && method.len() <= 16 && method.bytes().all(|b| b.is_ascii_uppercase())
 }
 
 /// Waits for the worker, and gives what it says: 1 it wants `url` with `method`, `head` and `body`; 3 the
@@ -360,7 +362,7 @@ thread_local! {
 }
 
 /// For whoever works on this: only a build with debug assertions prints it.
-fn log(text: &str) {
+fn debug(text: &str) {
     if cfg!(debug_assertions) {
         eprintln!("{}", &text[..text.floor_char_boundary(600)]);
     }
@@ -393,7 +395,7 @@ fn failed_script(text: &str) {
     let first = format!("script error: {}", text.lines().next().unwrap_or(""));
     note(&first);
     trouble(&first);
-    log(text);
+    debug(text);
 }
 
 struct Fetched {
@@ -467,7 +469,7 @@ fn ask(method: &str, url: &str, head: &str, body: &[u8]) -> Fetched {
         std::process::exit(3);
     }
     let got = answer();
-    log(&format!("{method} {url}: {} {}, {} bytes", got.status, got.kind, got.body.len()));
+    debug(&format!("{method} {url}: {} {}, {} bytes", got.status, got.kind, got.body.len()));
     if got.status == 0 || got.status >= 400 {
         let what = if got.status == 0 { "was not answered".to_string() } else { format!("\u{2192} {}", got.status) };
         let line = format!("{method} {url} {what}");
@@ -815,7 +817,7 @@ fn load(ctx: &Ctx<'_>, page: &Load, run: &mut Run, started: Instant, deadline: I
     host.set("soon", Function::new(ctx.clone(), |url: String| announce(&url))?)?;
     host.set("random", Function::new(ctx.clone(), host_random)?)?;
     host.set("now", Function::new(ctx.clone(), move || started.elapsed().as_secs_f64() * 1000.0)?)?;
-    host.set("log", Function::new(ctx.clone(), |text: String| log(&text))?)?;
+    host.set("log", Function::new(ctx.clone(), |text: String| debug(&text))?)?;
     host.set("error", Function::new(ctx.clone(), |text: String| failed_script(&text))?)?;
     host.set("note", Function::new(ctx.clone(), |text: String| note(&text))?)?;
     host.set("cookie", Function::new(ctx.clone(), host_cookie)?)?;
@@ -930,12 +932,12 @@ fn render(first: Load, run: &mut Run, millis: u64) -> Result<Left, String> {
 }
 
 /// The page, and what is to be done with it, as Scry sent them.
-fn read_job(input: &mut impl BufRead, parent: usize) -> io::Result<(Load, Run, u64)> {
+fn read_job(input: &mut impl BufRead, parent: Option<usize>) -> io::Result<(Load, Run, u64)> {
     let line = read_line(input)?;
     let words: Vec<&str> = line.split(' ').collect();
     let ["JOB", from, url, html, millis, app, cookie, storage, steps] = words[..] else { return Err(bad("not a job")) };
     let [from, url, html, millis, app, cookie, storage, steps] = numbers([from, url, html, millis, app, cookie, storage, steps])?;
-    if from != parent {
+    if parent.is_some_and(|parent| parent != from) {
         return Err(bad("the parent ended before this was tied to it"));
     }
     let page = Load {
@@ -964,6 +966,11 @@ fn read_job(input: &mut impl BufRead, parent: usize) -> io::Result<(Load, Run, u
 /// The worker's whole life: jail itself, take one page from its input, run its scripts, and write what
 /// they made of it. To `test` the jail it tries to get out instead.
 pub fn worker(test: bool) -> ! {
+    // On Windows the jail is there from the start, so a test of it has to be started inside one.
+    #[cfg(windows)]
+    if test && !os::is_contained() {
+        os::relay();
+    }
     let (free, parent) = os::prepare();
     let run = move || -> io::Result<()> {
         // Nothing of the page has been read yet. Everything past this line is what a server chose.
@@ -976,7 +983,7 @@ pub fn worker(test: bool) -> ! {
         }
         let (page, mut run, millis) = read_job(&mut io::stdin().lock(), parent)?;
         let left = render(page, &mut run, millis).map_err(|e| {
-            log(&e);
+            debug(&e);
             bad("the engine failed")
         })?;
         let goes = if left.goes.len() > MAX_URL { "" } else { &left.goes };

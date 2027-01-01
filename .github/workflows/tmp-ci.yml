@@ -56,3 +56,27 @@ jobs:
       - uses: actions/upload-artifact@v4
         if: ${{ !cancelled() }}
         with: { name: lock-diff, path: lock.diff }
+  windows:
+    runs-on: windows-2025
+    timeout-minutes: 30
+    steps:
+      - run: git config --global core.autocrlf true
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with: { persist-credentials: false }
+      - name: Build
+        run: |
+          rustup toolchain install "$RUSTUP_TOOLCHAIN" --profile minimal
+          cargo build --release --locked
+      - name: Libraries that it needs
+        run: grep -aio '[a-z0-9_-]*\.dll' target/release/scry.exe | sort -fu
+      - name: Addresses for the tests
+        run: |
+          for address in 93.184.216.34 93.184.216.35; do
+            netsh interface ipv4 add address "Loopback Pseudo-Interface 1" $address 255.255.255.0
+          done
+          netsh interface ipv6 add address "Loopback Pseudo-Interface 1" 2606:2800:220:1::34/64
+      - name: Test the program
+        env: { SCRY_TEST_STORE: 1 }
+        run: |
+          tests/test.sh target/release/scry.exe 2>&1 | tee test.log
+          if grep '^skip' test.log; then echo "every check has to run here"; exit 1; fi

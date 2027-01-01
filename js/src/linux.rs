@@ -71,7 +71,7 @@ impl Process {
 
 /// In the engine's process, before anything else: gives up what can be given up before the jail. Gives the
 /// parent's number, which the job has to name.
-pub fn prepare() -> (io::Result<()>, usize) {
+pub fn prepare() -> (io::Result<()>, Option<usize>) {
     // Before any thread, as capabilities belong to a thread: run by root, a worker that is taken over
     // would otherwise keep them all. Then it dies with its parent, and is what the kernel kills first
     // where memory is short.
@@ -84,7 +84,7 @@ pub fn prepare() -> (io::Result<()>, usize) {
         (dropped.and(tied), libc::getppid() as usize)
     };
     let _ = std::fs::write("/proc/self/oom_score_adj", "1000");
-    (free, parent)
+    (free, Some(parent))
 }
 
 /// Ends a process that could not be jailed.
