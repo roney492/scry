@@ -101,6 +101,19 @@ struct Origin {
     authority: String,
 }
 
+/// Whether `next` is the site that was typed: with or without "www.", or over https where http was typed.
+/// A redirect to anywhere else gets nothing of what the user meant for the typed one.
+fn same_site(typed: &Origin, next: &Origin) -> bool {
+    let parts = |origin: &Origin| {
+        let lower = origin.authority.to_ascii_lowercase();
+        let (name, port) = lower.rsplit_once(':').unwrap_or((lower.as_str(), ""));
+        (name.strip_prefix("www.").unwrap_or(name).to_string(), port.to_string())
+    };
+    let ((name, port), (next_name, next_port)) = (parts(typed), parts(next));
+    let upgraded = !typed.https && next.https && port == "80" && next_port == "443";
+    name == next_name && ((typed.https == next.https && port == next_port) || upgraded)
+}
+
 /// One step of --do.
 struct Step {
     kind: String,
@@ -124,6 +137,17 @@ struct Session {
     /// The folder for the files that a page hands out, or empty.
     download: String,
     steps: Vec<Step>,
+    /// How many files the page has handed out, and their bytes.
+    downloads: u32,
+    downloaded: u64,
+}
+
+impl Session {
+    /// Whether the user named this origin: they typed it, or gave it to --allow.
+    fn is_named(&self, origin: &Origin) -> bool {
+        let listed = |allowed: &Origin| allowed.https == origin.https && allowed.authority.eq_ignore_ascii_case(&origin.authority);
+        same_site(&self.typed, origin) || self.allow.iter().any(listed)
+    }
 }
 
 /// How long everything may take.
@@ -388,6 +412,20 @@ fn is_refused(ip: IpAddr) -> bool {
     !is_public(ip) || is_own(ip) || is_next_door(ip)
 }
 
+/// Clouds hand out credentials on these, which no page has a use for, so no page may send Scry there.
+fn is_metadata(ip: IpAddr) -> bool {
+    match ip.to_canonical() {
+        IpAddr::V4(v4) => {
+            let [a, b, c, d] = v4.octets();
+            v4.is_link_local() || matches!((a, b, c, d), (100, 100, 100, 200) | (192, 0, 0, 192) | (168, 63, 129, 16))
+        }
+        IpAddr::V6(v6) => {
+            let parts = v6.segments();
+            parts[0] & 0xffc0 == 0xfe80 || parts == [0xfd00, 0x0ec2, 0, 0, 0, 0, 0, 0x254]
+        }
+    }
+}
+
 /// Resolves the host, then connects to an address that was checked, never looking the name up again.
 /// A server at `sender` chose the host, if there is one, so it is not repeated outside what `quoted` allows.
 fn connect(authority: &str, allow_private: bool, sender: Option<IpAddr>, started: Instant) -> Result<TcpStream, String> {
@@ -406,8 +444,7 @@ fn connect(authority: &str, allow_private: bool, sender: Option<IpAddr>, started
         if !allow_private && sender != Some(ip) && is_refused(ip) {
             continue;
         }
-        // Clouds hand out credentials on link-local addresses, so no server may send us to one.
-        if sender.is_some() && matches!(ip.to_canonical(), IpAddr::V4(v4) if v4.is_link_local()) {
+        if sender.is_some() && is_metadata(ip) {
             continue;
         }
         match TcpStream::connect_timeout(&address, time_left(started)?) {
@@ -685,8 +722,8 @@ fn fetch(start: &str, allow_private: bool, ca_file: &str, session: &mut Session,
         // --allow-private is for the address that was typed. A public server cannot send us inside.
         allow_private &= !is_public(server);
         sender = Some(server);
-        // Only inside, where --allow-private let us go, may a certificate go unchecked.
-        let unchecked = session.insecure && target.https && is_refused(server);
+        // Only at a private address, where --allow-private let us go, may a certificate go unchecked.
+        let unchecked = session.insecure && target.https && !is_public(server);
         let mut conn = Conn::new(socket, target.https, &target.name, ca_file, unchecked, None, time_left(started)?)?;
         let mut lines = "Accept: text/html,text/plain;q=0.9,*/*;q=0.1\r\n".to_string();
         let path = target.path.split('?').next().unwrap_or("/");
@@ -700,7 +737,8 @@ fn fetch(start: &str, allow_private: bool, ca_file: &str, session: &mut Session,
         let reply = exchange(&mut conn, "GET", &target, &lines, &[], false, started)?;
         let head = reply.head.as_str();
         let status = status_of(head)?;
-        if session.app {
+        // One that a redirect led to sets none, unless the user named it.
+        if session.app && session.is_named(&Origin { https: target.https, authority: target.authority.clone() }) {
             for line in head.lines().skip(1).filter_map(|line| value_of(line, "set-cookie")) {
                 session.jar.take(line, &place, false);
             }
@@ -1627,7 +1665,16 @@ fn step_of(text: &str) -> Result<Step, String> {
         "upload" => {
             let (field, path) = field_and_value(rest).ok_or_else(wrong)?;
             step.target = field.to_string();
-            let file = std::fs::File::open(path).map_err(|e| format!("cannot read the file to upload: {e}"))?;
+            let found = std::fs::canonicalize(path).map_err(|e| format!("cannot read the file to upload: {e}"))?;
+            // Keys and passwords are kept in such places, and an agent can be talked into sending them.
+            if found.components().any(|part| part.as_os_str().to_string_lossy().starts_with('.')) {
+                return Err("a hidden file, or one in a hidden folder, is not uploaded".to_string());
+            }
+            // A pipe or a device could be read for ever.
+            if !found.is_file() {
+                return Err("only a regular file can be uploaded".to_string());
+            }
+            let file = std::fs::File::open(&found).map_err(|e| format!("cannot read the file to upload: {e}"))?;
             io::Read::read_to_end(&mut io::Read::take(file, MAX_UPLOAD + 1), &mut step.value).map_err(|e| format!("cannot read the file to upload: {e}"))?;
             if step.value.len() as u64 > MAX_UPLOAD {
                 return Err("the file to upload is too large".to_string());
@@ -1717,8 +1764,9 @@ fn run() -> Result<(), String> {
         Err(VarError::NotUnicode(_)) => return Err("SCRY_CA_FILE is not UTF-8".to_string()),
     };
 
-    with_scripts |= !session.steps.is_empty();
     session.app = !session.steps.is_empty() || !session_file.is_empty();
+    // An app is used with its scripts.
+    with_scripts |= session.app;
     if session.app {
         TOTAL.store(APP_SECS, Ordering::Relaxed);
     }

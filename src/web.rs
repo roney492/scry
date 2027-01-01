@@ -9,6 +9,8 @@ const MAX_COOKIES: usize = 200;
 const MAX_COOKIE: usize = 4096;
 const MAX_ORIGINS: usize = 20;
 const MAX_SESSION: u64 = 8 << 20;
+/// What the pages of all origins keep together, which with the cookies fits in a session file.
+const MAX_KEPT: usize = 6 << 20;
 const FIRST_LINE: &str = "scry-session 1";
 
 struct Cookie {
@@ -83,6 +85,11 @@ fn under(host: &str, domain: &str) -> bool {
             && !host.ends_with(|c: char| c.is_ascii_digit()))
 }
 
+/// Whether what is sent there cannot be read on the way: https, or this very machine.
+fn is_safe(place: &Place) -> bool {
+    place.https || ["localhost", "127.0.0.1", "::1"].iter().any(|name| place.host.eq_ignore_ascii_case(name))
+}
+
 fn on_path(path: &str, cookie: &str) -> bool {
     path.starts_with(cookie) && (path.len() == cookie.len() || cookie.ends_with('/') || path[cookie.len()..].starts_with('/'))
 }
@@ -145,6 +152,17 @@ impl Jar {
         if let Some(age) = age {
             cookie.expires = if age <= 0 { 1 } else { now().saturating_add(age as u64) };
         }
+        // As in browsers: plain http neither sets nor replaces a Secure cookie, and these two names are
+        // promises about how one was set.
+        if !is_safe(place) && (cookie.secure || self.cookies.iter().any(|old| old.secure && old.name == cookie.name && old.domain == cookie.domain)) {
+            return;
+        }
+        if name.starts_with("__Secure-") && !cookie.secure {
+            return;
+        }
+        if name.starts_with("__Host-") && !(cookie.secure && cookie.host_only && cookie.path == "/") {
+            return;
+        }
         let same = |old: &Cookie| old.name == cookie.name && old.domain == cookie.domain && old.path == cookie.path;
         // A script cannot change what is kept from scripts.
         if by_script && self.cookies.iter().any(|old| same(old) && old.http_only) {
@@ -166,7 +184,7 @@ impl Jar {
         let mut out = String::new();
         for cookie in &self.cookies {
             let host = if cookie.host_only { place.host.eq_ignore_ascii_case(&cookie.domain) } else { under(place.host, &cookie.domain) };
-            if !host || !on_path(place.path, &cookie.path) || (cookie.secure && !place.https) {
+            if !host || !on_path(place.path, &cookie.path) || (cookie.secure && !is_safe(place)) {
                 continue;
             }
             if (for_script && cookie.http_only) || (cookie.expires != 0 && cookie.expires <= time) {
@@ -185,11 +203,11 @@ impl Jar {
     }
 
     pub fn keep(&mut self, origin: &str, json: &str) {
-        if !is_clean(json) || json.is_empty() {
+        if !is_clean(json) || json.is_empty() || json.len() > MAX_KEPT {
             return;
         }
         self.storage.retain(|(at, _)| at != origin);
-        if self.storage.len() >= MAX_ORIGINS {
+        while self.storage.len() >= MAX_ORIGINS || self.storage.iter().map(|(_, kept)| kept.len()).sum::<usize>() + json.len() > MAX_KEPT {
             self.storage.remove(0);
         }
         self.storage.push((origin.to_string(), json.to_string()));
@@ -244,30 +262,34 @@ impl Jar {
         for (origin, json) in &self.storage {
             text.push_str(&format!("S\t{origin}\t{json}\n"));
         }
+        // Written beside it and moved over it, so that it is always whole, and readable by its user alone
+        // also where a file of that name was open to others.
+        let new = format!("{file}.new-{}", std::process::id());
         let mut how = OpenOptions::new();
-        how.write(true).create(true).truncate(true);
+        how.write(true).create_new(true);
         #[cfg(unix)]
         std::os::unix::fs::OpenOptionsExt::mode(&mut how, 0o600);
-        how.open(file).and_then(|mut open| open.write_all(text.as_bytes())).map_err(|e| format!("cannot write the session file: {e}"))
+        let written = how.open(&new).and_then(|mut open| open.write_all(text.as_bytes())).and_then(|()| std::fs::rename(&new, file));
+        written.map_err(|e| {
+            let _ = std::fs::remove_file(&new);
+            format!("cannot write the session file: {e}")
+        })
     }
 }
 
 /// A file name that a server or a page chose, made one that only names a file in the folder for downloads.
-fn safe_name(name: &str) -> String {
+/// Each starts with "scry-", so that none passes for a file that programs and agents read on their own,
+/// such as CLAUDE.md or package.json, or for a Windows device.
+pub fn safe_name(name: &str) -> String {
     let last = name.rsplit(['/', '\\']).next().unwrap_or("");
     let kept: String = last.chars().filter(|&c| c.is_alphanumeric() || matches!(c, '.' | '_' | '-' | ' ' | '(' | ')')).collect();
     let kept = kept.trim_matches([' ', '.']);
     // The end says what kind of file it is, so that is what stays of a long name.
     let long = kept.chars().count().saturating_sub(70);
     let kept: String = kept.chars().skip(long).collect();
-    let stem = kept.split('.').next().unwrap_or("").trim().to_ascii_lowercase();
-    // Names that Windows takes for devices, whatever follows them.
-    let device = matches!(stem.as_str(), "con" | "prn" | "aux" | "nul" | "conin$" | "conout$")
-        || (stem.len() == 4 && (stem.starts_with("com") || stem.starts_with("lpt")) && stem.ends_with(|c: char| c.is_ascii_digit()));
     match kept.trim_matches([' ', '.']) {
-        "" => "download".to_string(),
-        name if device => format!("_{name}"),
-        name => name.to_string(),
+        "" => "scry-download".to_string(),
+        name => format!("scry-{name}"),
     }
 }
 
@@ -285,6 +307,13 @@ pub fn save_download(folder: &str, name: &str, data: &[u8]) -> Result<String, St
         match OpenOptions::new().write(true).create_new(true).open(&path) {
             Ok(mut file) => {
                 file.write_all(data).map_err(|e| format!("cannot write a download: {e}"))?;
+                // Marked as from the internet, as browsers mark it, so that Windows asks before it runs one.
+                #[cfg(windows)]
+                {
+                    let mut mark = path.clone().into_os_string();
+                    mark.push(":Zone.Identifier");
+                    let _ = std::fs::write(mark, "[ZoneTransfer]\r\nZoneId=3\r\n");
+                }
                 return Ok(path.display().to_string());
             }
             Err(e) if e.kind() == io::ErrorKind::AlreadyExists => continue,

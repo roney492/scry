@@ -9,7 +9,7 @@
 //! that it redirected to, and those of --allow.
 
 use std::net::{IpAddr, SocketAddr, TcpStream, ToSocketAddrs};
-use std::sync::atomic::{AtomicI64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI64, Ordering};
 use std::sync::mpsc::{self, Receiver, Sender};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
@@ -17,8 +17,8 @@ use std::time::{Duration, Instant};
 use super::conn::Conn;
 use super::web::{self, Place};
 use super::{
-    Home, MAX_REDIRECTS, Origin, Reply, Session, Target, escape, exchange, header, is_refused, is_text, media_type, resolve,
-    split_url, status_of, time_left, total_secs, value_of,
+    Home, MAX_REDIRECTS, Origin, Reply, Session, Target, escape, exchange, header, is_metadata, is_refused, is_text,
+    is_public, media_type, resolve, split_url, status_of, time_left, total_secs, value_of,
 };
 
 // As in conn.rs: Rattle calls the crate through `js/engine.rt`, and rustc uses the crate itself.
@@ -30,7 +30,9 @@ use scry_js as engine;
 const MAX_REQUESTS: u32 = 300;
 /// Bytes of all replies together. ponytail: those that come at once share what is left, so near the limit a
 /// later script can take what an earlier one needed. Keep some back for the next in turn if pages get there.
-const MAX_FETCHED: i64 = 64 << 20;
+const MAX_FETCHED: i64 = 32 << 20;
+/// An app that is used may be larger, and what it hands out comes this way too.
+const MAX_APP_FETCHED: i64 = 64 << 20;
 /// How many of the scripts that the page names are fetched at once, and how many connections are kept.
 const MAX_HELPERS: usize = 6;
 const MAX_IDLE: usize = 32;
@@ -41,6 +43,9 @@ const MOST_APP_MILLIS: u64 = 75_000;
 const LAST_MILLIS: u64 = 2_000;
 /// The most request and console lines that --log prints.
 const MAX_LINES: usize = 200;
+/// The most files that a page may hand out in one run, and their bytes together.
+const MAX_FILES: u32 = 20;
+const MAX_SAVED: u64 = 128 << 20;
 
 /// What the scripts made of the page.
 pub struct Outcome {
@@ -145,6 +150,8 @@ struct Fetcher {
     /// The origins that the user named.
     mine: Vec<Origin>,
     seen: Mutex<Vec<String>>,
+    /// Something other than a GET or a HEAD has been sent, so running again may do it again.
+    sent: AtomicBool,
 }
 
 /// A script that the page names, to fetch before its turn.
@@ -230,22 +237,18 @@ impl Fetcher {
         // A page that a script went to, of an origin that the user did not name, gets into nothing.
         let trusted = !self.app() || self.is_mine(doc.https, &doc.authority);
         if let Some(home) = &self.home {
-            // Clouds hand out credentials on link-local addresses, which no page has a use for.
-            let link_local = matches!(home.address.ip().to_canonical(), IpAddr::V4(v4) if v4.is_link_local());
-            if *at_home && trusted && !link_local && target.https == home.https && target.authority.eq_ignore_ascii_case(&home.authority) {
+            if *at_home && trusted && !is_metadata(home.address.ip()) && target.https == home.https && target.authority.eq_ignore_ascii_case(&home.authority) {
                 // The name is not looked up again, so it cannot lead to another address now.
                 return Ok(vec![home.address]);
             }
         }
-        let named = *at_home && trusted && self.is_allowed(target);
+        // --allow opens private addresses only to a page that is on one itself: none from outside may get in.
+        let named = *at_home && trusted && self.home.is_some() && self.is_allowed(target);
         if !named {
             *at_home = false;
         }
         let found = look_up(&target.authority, time_left(self.started)?)?;
-        let fine = |address: &SocketAddr| {
-            let link_local = matches!(address.ip().to_canonical(), IpAddr::V4(v4) if v4.is_link_local());
-            (named && !link_local) || !is_refused(address.ip())
-        };
+        let fine = |address: &SocketAddr| !is_metadata(address.ip()) && (named || !is_refused(address.ip()));
         Ok(found.into_iter().filter(fine).collect())
     }
 
@@ -269,8 +272,8 @@ impl Fetcher {
         for &address in addresses {
             if let Ok(socket) = TcpStream::connect_timeout(&address, time_left(self.started)?) {
                 let allowance = Some(self.allowance.clone());
-                // Without a certificate that holds only inside, where --allow-private let us go.
-                let unchecked = insecure && is_refused(address.ip());
+                // Without a certificate that holds only at a private address, where the user let us go.
+                let unchecked = insecure && !is_public(address.ip());
                 let conn = Conn::new(socket, target.https, &target.name, &self.ca_file, unchecked, allowance, time_left(self.started)?)?;
                 return Ok(Open { https: target.https, authority: target.authority.clone(), address, conn });
             }
@@ -281,6 +284,9 @@ impl Fetcher {
     /// One request to one of `addresses`, over an idle connection if there is one. Only a GET may be sent
     /// twice, so anything else takes a new connection.
     fn send(&self, method: &str, target: &Target, addresses: &[SocketAddr], lines: &str, body: &[u8]) -> Result<Reply, Failure> {
+        if method != "GET" && method != "HEAD" {
+            self.sent.store(true, Ordering::SeqCst);
+        }
         if let Some(mut open) = self.take_idle(target, addresses).filter(|_| method == "GET") {
             let reply = exchange(&mut open.conn, method, target, lines, body, true, self.started);
             // One that the server gave up just then is no failure. The request is sent once more, over a new one.
@@ -344,6 +350,7 @@ impl Fetcher {
     fn request(&self, method: &str, start: &str, given: &str, body: &[u8]) -> Result<Answer, Failure> {
         let doc = self.doc();
         let origin = doc.origin();
+        let first = split_url(start)?;
         let mut url = start.to_string();
         let mut method = method.to_string();
         let mut body = body;
@@ -365,6 +372,10 @@ impl Fetcher {
             }
             let addresses = self.addresses(&target, &mut at_home)?;
             let mut lines = if full { script_lines(given) } else { String::new() };
+            // As in browsers, what proves who is asking does not follow a redirect to another origin.
+            if target.https != first.https || !target.authority.eq_ignore_ascii_case(&first.authority) {
+                lines = lines.split_inclusive("\r\n").filter(|line| !line.starts_with("authorization: ")).collect();
+            }
             if !lines.contains("accept: ") {
                 lines.push_str("Accept: */*\r\n");
             }
@@ -411,10 +422,17 @@ impl Fetcher {
     }
 
     fn save(&self, name: &str, data: &[u8]) -> String {
-        let folder = self.session.lock().unwrap().download.clone();
+        let mut session = self.session.lock().unwrap();
+        let folder = session.download.clone();
         if folder.is_empty() {
-            return format!("the page hands out the file {name} ({} bytes): --download DIR saves it", data.len());
+            return format!("the page hands out the file {} ({} bytes): --download DIR saves it", web::safe_name(name), data.len());
         }
+        session.downloads += 1;
+        session.downloaded = session.downloaded.saturating_add(data.len() as u64);
+        if session.downloads > MAX_FILES || session.downloaded > MAX_SAVED {
+            return "the page hands out more files than are saved in one run".to_string();
+        }
+        drop(session);
         match web::save_download(&folder, name, data) {
             Ok(path) => format!("saved {} bytes to {path}", data.len()),
             Err(why) => why,
@@ -433,9 +451,12 @@ impl Fetcher {
             let target = split_url(&url)?;
             let to_mine = self.is_mine(target.https, &target.authority);
             let plain = method == "GET";
-            if !plain && !(from_mine && to_mine) {
+            // A page of another origin is never loaded here: what is still to be filled in is not for it. The
+            // flag that would allow it is not named, as the page chose where to go.
+            if !(from_mine && to_mine) {
                 let scheme = if target.https { "https" } else { "http" };
-                return Ok(Went::Stays(format!("not sent: a {method} to {scheme}://{}, which --allow would let through", target.host)));
+                let what = if plain { "not gone to" } else { "not sent" };
+                return Ok(Went::Stays(format!("{what}: {method} {scheme}://{}, which is not an origin that was named", target.host)));
             }
             let addresses = self.addresses(&target, &mut at_home)?;
             let mut lines = "Accept: text/html,application/xhtml+xml,*/*;q=0.8\r\n".to_string();
@@ -444,8 +465,9 @@ impl Fetcher {
                 lines.push_str(&format!("Content-Type: {kind}\r\nOrigin: {}\r\n", doc.origin()));
                 lines.push_str(&format!("Referer: {}\r\n", doc.url.split('#').next().unwrap_or("")));
             }
-            if to_mine {
-                lines.push_str(&self.cookie_line(&target));
+            lines.push_str(&self.cookie_line(&target));
+            if !plain {
+                self.sent.store(true, Ordering::SeqCst);
             }
             let mut open = self.open(&target, &addresses)?;
             let reply = exchange(&mut open.conn, &method, &target, &lines, body, true, self.started)?;
@@ -521,20 +543,27 @@ pub fn run(url: &str, html: &str, status: u32, home: &Option<Home>, ca_file: &st
     for step in &session.steps {
         engine::plan_step(&mut plan, &step.kind, &step.target, &step.value, &step.name, &step.mime);
     }
+    let landed = Origin { https: doc.https, authority: doc.authority.clone() };
+    if !session.steps.is_empty() && !session.is_named(&landed) {
+        return Err("the page redirected to an origin that was not named, so no step was taken there; without --do it shows where".to_string());
+    }
     let mut mine: Vec<Origin> = session.allow.clone();
     mine.push(session.typed.clone());
-    mine.push(Origin { https: doc.https, authority: doc.authority.clone() });
+    if session.is_named(&landed) {
+        mine.push(landed);
+    }
     let mut js = engine::start(url, html, left, &plan);
     let fetcher = Arc::new(Fetcher {
         doc: Mutex::new(doc),
         home: home.clone(),
         ca_file: ca_file.to_string(),
         started,
-        allowance: Arc::new(AtomicI64::new(MAX_FETCHED)),
+        allowance: Arc::new(AtomicI64::new(if app { MAX_APP_FETCHED } else { MAX_FETCHED })),
         idle: Mutex::new(Vec::new()),
         session: Mutex::new(std::mem::take(session)),
         mine,
         seen: Mutex::new(Vec::new()),
+        sent: AtomicBool::new(false),
     });
     let outcome = follow(&mut js, &fetcher, status, started);
     // The helpers may still hold the fetcher, so the session is taken back out of it.
@@ -600,7 +629,12 @@ fn follow(js: &mut engine::Js, fetcher: &Arc<Fetcher>, mut status: u32, started:
                     Err(_) => engine::reply(js, 0, "", "", "", "", b"", false),
                 };
             }
+            // Only an app goes anywhere, sets cookies or hands out files: what else the engine says of it is refused.
+            5 if !fetcher.app() || requests >= MAX_REQUESTS => {
+                engine::reply(js, 0, "", "", "", "", b"the page was not gone to", false);
+            }
             5 => {
+                requests += 1;
                 let doc = fetcher.doc();
                 fetcher.session.lock().unwrap().jar.keep(&doc.origin(), engine::storage(js));
                 let (method, url) = (engine::method(js).to_string(), engine::url(js).to_string());
@@ -624,10 +658,11 @@ fn follow(js: &mut engine::Js, fetcher: &Arc<Fetcher>, mut status: u32, started:
             }
             6 => {
                 let doc = fetcher.doc();
-                if fetcher.is_mine(doc.https, &doc.authority) {
+                if fetcher.app() && fetcher.is_mine(doc.https, &doc.authority) {
                     fetcher.session.lock().unwrap().jar.take(engine::head(js), &place(doc.https, &doc.name, &doc.path), true);
                 }
             }
+            7 if !fetcher.app() => {}
             7 => {
                 let line = fetcher.save(engine::name(js), engine::body(js));
                 saved.push_str(&line);
@@ -635,8 +670,12 @@ fn follow(js: &mut engine::Js, fetcher: &Arc<Fetcher>, mut status: u32, started:
             }
             _ => {
                 let seen = fetcher.seen.lock().unwrap().join("\n");
+                let mut note = engine::failure(js).to_string();
+                if fetcher.sent.load(Ordering::SeqCst) {
+                    note.push_str("; something had been sent by then, so see whether it took effect before doing it again");
+                }
                 return Outcome {
-                    html: None, note: engine::failure(js).to_string(), goes: String::new(), at: String::new(), status,
+                    html: None, note, goes: String::new(), at: String::new(), status,
                     results: saved, log: seen, snapshot: String::new(), failed: u32::from(!fetcher.session.lock().unwrap().steps.is_empty()),
                 };
             }
@@ -653,12 +692,13 @@ fn follow(js: &mut engine::Js, fetcher: &Arc<Fetcher>, mut status: u32, started:
         lacks.push("scripts were still at work when time ran out".to_string());
     }
     if unsent > 0 && app {
-        lacks.push(format!("{} not sent, as more than a GET goes only to the typed origin and those of --allow", count(unsent, "request", "requests")));
+        lacks.push(format!("{} not sent, as more than a GET goes only between origins that were named", count(unsent, "request", "requests")));
     } else if unsent > 0 {
-        lacks.push(format!("{} not sent, as scry sends only GET without --do or --session", count(unsent, "request", "requests")));
+        lacks.push(format!("{} not sent, as scry sends only GET", count(unsent, "request", "requests")));
     }
     if failed > 0 {
-        lacks.push(format!("{failed} of {} failed", count(requests, "request", "requests")));
+        // Those that were not sent are told of above, and are not among these.
+        lacks.push(format!("{failed} of {} failed", count(requests.saturating_sub(unsent), "request", "requests")));
     }
     let errors = engine::errors(js);
     if errors > 0 {
@@ -670,7 +710,7 @@ fn follow(js: &mut engine::Js, fetcher: &Arc<Fetcher>, mut status: u32, started:
         lacks.push(format!("scry leaves out {}", kinds.join(", ")));
     }
     let note = if lacks.is_empty() {
-        format!("run, {}", count(requests, "request", "requests"))
+        format!("run, {}", count(requests.saturating_sub(unsent), "request", "requests"))
     } else {
         format!("run, but parts of the page may be missing: {}", lacks.join("; "))
     };
@@ -680,7 +720,9 @@ fn follow(js: &mut engine::Js, fetcher: &Arc<Fetcher>, mut status: u32, started:
     }
     log.push_str(engine::log(js));
     // A script can change the address that is shown without going anywhere.
-    let shown = engine::at(js);
+    // It is printed as Scry's own word, so one of another origin is not taken from the engine.
+    let told = engine::at(js);
+    let shown = if Doc::new(told).is_ok_and(|told| told.origin() == doc.origin()) { told } else { "" };
     let changed = went || (app && !shown.is_empty() && shown != doc.url);
     let at = if changed { if shown.is_empty() { doc.url.clone() } else { shown.to_string() } } else { String::new() };
     let mut results = engine::results(js).to_string();

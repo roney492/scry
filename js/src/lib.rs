@@ -794,6 +794,7 @@ fn take_step(ctx: &Ctx<'_>, run: &mut Run, deadline: Instant) -> rquickjs::Resul
         }
         jobs(ctx);
         settle(ctx, STEP_MS, deadline);
+        globals.get::<_, Function>("__stepped")?.call::<_, ()>(())?;
     }
     let mut line = format!("step {number}, {kind} {target}: {}", if wrong.is_empty() { "done" } else { &wrong });
     TROUBLE.with_borrow(|trouble| {

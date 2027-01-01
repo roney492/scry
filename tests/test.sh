@@ -400,9 +400,16 @@ has "app: a choice in a list, and a button of one row" "approved" "$page"
 has "app: and only the rows of that choice" "1 orders" "$page"
 page=$(run --session "$kept" --download "$shots" --do "click Export CSV" --do "click Receipt PDF" --do "click Download notes" \
   "$base/app/list.html")
-has "app: a file that a link gives" "A-1003,Sam Okafor" "$(cat "$shots/orders.csv" 2>&1)"
-has "app: a file that is not text" "%PDF-1.4" "$(head -c 8 "$shots/receipt.pdf" 2>&1)"
-has "app: a file that a script makes, under a safe name" "notes:" "$(cat "$shots/notes.txt" 2>&1)"
+has "app: a file that a link gives" "A-1003,Sam Okafor" "$(cat "$shots/scry-orders.csv" 2>&1)"
+has "app: a file that is not text" "%PDF-1.4" "$(head -c 8 "$shots/scry-receipt.pdf" 2>&1)"
+has "app: a file that a script makes, under a safe name" "notes:" "$(cat "$shots/scry-notes.txt" 2>&1)"
+mkdir "$site/.private" && echo key > "$site/.private/key.txt"
+refused "app: a file in a hidden folder is not uploaded" "hidden folder" \
+  --allow-private --do "upload Attachment=$site/.private/key.txt" "$base/app/edit.html"
+refused "app: a redirect to another origin takes no step" "was not named" \
+  --allow-private --do "click Help" "$base/to?http://localhost:$port/app/edit.html"
+page=$(run --do "click Help" "$base/app/edit.html")
+has "app: a step is taken where the address was typed" "step 1, click Help: done" "$page"
 page=$(run --session "$kept" --do "click Clear" "$base/app/list.html")
 has "app: a click that fails in the page is told of" "script error" "$page"
 refused "app: a form with a required field empty is not sent" '"customer" is required' \

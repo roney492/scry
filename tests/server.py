@@ -78,6 +78,10 @@ def form_fields(kind, body):
 
 
 class Handler(http.server.SimpleHTTPRequestHandler):
+    # Windows takes these from its registry, which may call a script plain text.
+    extensions_map = {**http.server.SimpleHTTPRequestHandler.extensions_map, ".js": "text/javascript", ".mjs": "text/javascript",
+                      ".json": "application/json"}
+
     def log_message(self, *args):
         pass
 

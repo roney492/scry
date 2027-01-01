@@ -45,6 +45,8 @@ const missed = { live: false, worker: false, canvas: false, frame: false, deep: 
 const report = (where, error) => host.error(`${where}: ${error && (error.stack ? `${error.message}\n${error.stack}` : error.message || error)}`);
 // With --do or --session the page is an app that is used: it may send what it wants to where Scry allows.
 let app = false;
+// A step is being taken, or what it led to is still at work.
+let stepping = false;
 const guarded = (where, fn) => { try { fn(); } catch (e) { report(where, e); } };
 
 // ---- console -------------------------------------------------------------------------------------
@@ -594,7 +596,8 @@ g.__load = (url, html, used, cookie, stored) => {
   for (const n of ['scrollTo', 'scroll', 'scrollBy', 'focus', 'blur', 'close', 'print', 'stop']) define(n, () => {});
   // Who asked for a step wants what it does, so a question that it raises is answered with yes.
   define('alert', (text) => { host.note(`alert: ${String(text).slice(0, 500)}`); });
-  define('confirm', (text) => { host.note(`confirm: ${String(text).slice(0, 500)} (${app ? 'accepted' : 'declined'})`); return app; });
+  // Yes only to what a step of the user's led to, and not to what a page asks by itself.
+  define('confirm', (text) => { const yes = app && stepping; host.note(`confirm: ${String(text).slice(0, 500)} (${yes ? 'accepted' : 'declined'})`); return yes; });
   define('prompt', () => null);
   define('open', (url) => { if (app && url) go(url); return null; });
   define('performance', { now, timeOrigin: realDateNow(), mark() {}, measure() {}, clearMarks() {}, clearMeasures() {}, getEntriesByType: () => [], getEntriesByName: () => [], getEntries: () => [], timing: { navigationStart: realDateNow() } });
@@ -822,7 +825,8 @@ g.__nav = () => {
   g.__navigate = null;
   return n ? [n.method, n.url, n.type, n.body, n.save === undefined ? null : n.save] : null;
 };
-g.__step = (kind, target, value, name, mime) => act.step(kind, target, value, name, mime);
+g.__step = (kind, target, value, name, mime) => { stepping = true; return act.step(kind, target, value, name, mime); };
+g.__stepped = () => { stepping = false; };
 g.__has = (text) => act.has(text);
 // The address that the page shows, which a script can change without loading another.
 g.__at = () => pageURL.href;
