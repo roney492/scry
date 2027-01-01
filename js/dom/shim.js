@@ -49,6 +49,9 @@ let app = false;
 let stepping = false;
 const guarded = (where, fn) => { try { fn(); } catch (e) { report(where, e); } };
 
+// Nothing can be selected without a layout, but pages ask what is, React at every key that is pressed.
+const selection = { anchorNode: null, anchorOffset: 0, focusNode: null, focusOffset: 0, isCollapsed: true, rangeCount: 0, type: 'None', addRange() {}, removeAllRanges() {}, removeRange() {}, collapse() {}, collapseToStart() {}, collapseToEnd() {}, selectAllChildren() {}, setBaseAndExtent() {}, extend() {}, containsNode: () => false, toString: () => '' };
+
 // ---- console -------------------------------------------------------------------------------------
 const shown = (a) => { try { return a instanceof Error ? `${a.message}\n${a.stack}` : typeof a === 'object' ? JSON.stringify(a) : String(a); } catch { return '?'; } };
 const say = (level) => (...args) => {
@@ -583,7 +586,7 @@ g.__load = (url, html, used, cookie, stored) => {
   document.adoptedStyleSheets = [];
   document.hasFocus = () => true;
   document.elementFromPoint = () => null;
-  document.getSelection = () => null;
+  document.getSelection = () => selection;
   document.fonts = { ready: Promise.resolve(), load: () => Promise.resolve([]), check: () => true, addEventListener() {}, removeEventListener() {}, add() {} };
   document.startViewTransition = undefined;
 
@@ -611,7 +614,7 @@ g.__load = (url, html, used, cookie, stored) => {
   define('PerformanceObserver', Object.assign(class { observe() {} disconnect() {} takeRecords() { return []; } }, { supportedEntryTypes: [] }));
   const style = () => new Proxy({ getPropertyValue: () => '', getPropertyPriority: () => '', setProperty() {}, removeProperty() {} }, { get: (t, k) => (k in t ? t[k] : '') });
   define('getComputedStyle', style);
-  define('getSelection', () => null);
+  define('getSelection', () => selection);
   define('CSSStyleSheet', class CSSStyleSheet { constructor() { this.cssRules = []; } insertRule() { return 0; } deleteRule() {} replaceSync() {} replace() { return Promise.resolve(this); } });
   define('CSS', { supports: () => false, escape: (s) => String(s).replace(/[^\w-]/g, '\\$&'), registerProperty() {} });
   const observer = (entry) => class {

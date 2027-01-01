@@ -357,6 +357,8 @@ thread_local! {
     static ERRORS: Cell<u32> = const { Cell::new(0) };
     /// What the console said, and what failed.
     static LOG: RefCell<Vec<String>> = const { RefCell::new(Vec::new()) };
+    /// The address of the page that is loaded.
+    static PAGE: RefCell<String> = const { RefCell::new(String::new()) };
     /// What went wrong since the step that is being taken began.
     static TROUBLE: RefCell<Vec<String>> = const { RefCell::new(Vec::new()) };
 }
@@ -387,6 +389,19 @@ fn trouble(text: &str) {
             lines.push(line_of(text.lines().next().unwrap_or("")).chars().take(160).collect());
         }
     });
+}
+
+/// Whether `url` is on the site of the page that is loaded: the same host, or two names under one, such
+/// as app. and api. What fails there is told of with a step, and what fails at an advertiser's is not.
+fn is_own_site(url: &str) -> bool {
+    let site = |url: &str| {
+        let host = url::Url::parse(url).ok()?.host_str()?.to_string();
+        let address = host.starts_with('[') || host.parse::<std::net::IpAddr>().is_ok();
+        let mut last: Vec<&str> = host.rsplit('.').take(if address { usize::MAX } else { 2 }).collect();
+        last.reverse();
+        Some(last.join("."))
+    };
+    PAGE.with_borrow(|page| site(url).is_some_and(|this| Some(this) == site(page)))
 }
 
 /// A script failed.
@@ -472,9 +487,10 @@ fn ask(method: &str, url: &str, head: &str, body: &[u8]) -> Fetched {
     debug(&format!("{method} {url}: {} {}, {} bytes", got.status, got.kind, got.body.len()));
     if got.status == 0 || got.status >= 400 {
         let what = if got.status == 0 { "was not answered".to_string() } else { format!("\u{2192} {}", got.status) };
-        let line = format!("{method} {url} {what}");
-        note(&line);
-        trouble(&line);
+        note(&format!("{method} {url} {what}"));
+        if is_own_site(url) {
+            trouble(&format!("{method} {} {what}", url.split('?').next().unwrap_or(url)));
+        }
     }
     got
 }
@@ -811,6 +827,7 @@ fn take_step(ctx: &Ctx<'_>, run: &mut Run, deadline: Instant) -> rquickjs::Resul
 
 /// Loads one page into a fresh context, runs its scripts, and takes what steps it can there.
 fn load(ctx: &Ctx<'_>, page: &Load, run: &mut Run, started: Instant, deadline: Instant, stop: &Cell<Instant>, stopped: &Cell<bool>) -> rquickjs::Result<Next> {
+    PAGE.with_borrow_mut(|url| url.clone_from(&page.url));
     let globals = ctx.globals();
     let host = Object::new(ctx.clone())?;
     host.set("fetch", Function::new(ctx.clone(), host_fetch)?)?;
