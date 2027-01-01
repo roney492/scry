@@ -1,0 +1,58 @@
+# For the fork only: never part of a pull request.
+name: tmp-ci
+on:
+  push:
+    branches: [ci-**]
+permissions:
+  contents: read
+concurrency:
+  group: tmp-ci-${{ github.ref }}
+  cancel-in-progress: true
+defaults:
+  run:
+    shell: bash
+env:
+  RUSTUP_TOOLCHAIN: 1.100.1
+jobs:
+  linux:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with: { persist-credentials: false }
+      - name: Build
+        run: |
+          rustup toolchain install "$RUSTUP_TOOLCHAIN" --profile minimal
+          cargo build --release --locked
+      - name: Test the program
+        run: |
+          sudo tests/test.sh target/release/scry 2>&1 | tee test.log
+          if grep '^skip' test.log; then echo "every check has to run here"; exit 1; fi
+      - name: Bundle is what its sources make
+        if: ${{ !cancelled() }}
+        run: |
+          js/dom/bundle.sh --check
+          node js/dom/intl-test.mjs js/dom/intl.js
+  proof:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 120
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with: { persist-credentials: false }
+      - name: Room for the proof check
+        run: |
+          sudo fallocate -l 12G /swap-proof && sudo chmod 600 /swap-proof
+          sudo mkswap -q /swap-proof && sudo swapon /swap-proof
+          free -g
+      - name: Proof check and build with Rattle
+        run: |
+          ./setup.sh
+          bazel build //:scry
+      - name: Test that program
+        run: sudo tests/test.sh bazel-bin/scry
+      - name: Bazel's lock file, as this build left it
+        if: ${{ !cancelled() }}
+        run: git diff --stat MODULE.bazel.lock; git diff MODULE.bazel.lock > lock.diff
+      - uses: actions/upload-artifact@v4
+        if: ${{ !cancelled() }}
+        with: { name: lock-diff, path: lock.diff }
