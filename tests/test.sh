@@ -422,12 +422,12 @@ has "app: a handler set as a property can say no" "searched plums; " "$page"
 has "app: a box stays ticked when the page writes it again" "terms true; " "$page"
 has "app: events come down from the window, and one listener's error stops no other" "window; heard on tell; " "$page"
 has "app: back within the page" "back at the start; " "$page"
-has "app: a button of one card" "cancel; " "$page"
+has "app: a button of one card" "cancel;" "$page"
 has "app: SHA-256, as sign-ins ask" "sha ba7816bf8f01cfea; " "$page"
 has "app: a response read as a stream" "stream <!doctype; " "$page"
 page=$(run --do "click ORD-1 >> Cancel" "$base/app/records.html" || true)
 has "app: a record with no such button gets no other's" 'nothing to click says "ORD-1 >> Cancel"' "$page"
-hasnt "app: and nothing else is clicked" "cancel; " "$page"
+hasnt "app: and nothing else is clicked" "cancel;" "$page"
 page=$(run --do "fill Pin=1234" --do "click Peek" "$base/app/records.html" || true)
 has "app: a password is not put in an address" "would put a password in the address" "$page"
 page=$(run --do "click Send by script" "$base/app/records.html")
