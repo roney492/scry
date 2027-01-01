@@ -410,6 +410,11 @@ refused "app: a redirect to another origin takes no step" "was not named" \
   --allow-private --do "click Help" "$base/to?http://localhost:$port/app/edit.html"
 page=$(run --do "click Help" "$base/app/edit.html")
 has "app: a step is taken where the address was typed" "step 1, click Help: done" "$page"
+page=$(run --do "click Open row" --do "click Stay here" --do "fill Who=Dana" --do "click Check" "$base/app/legacy.html")
+has "app: handlers written into the HTML run, and can say no" "row of Open row; link; changed Dana; checked Dana;" "$page"
+has "app: also the body's onload" "loaded" "$page"
+hasnt "app: and what they say no to is not gone to" "now at" "$page"
+has "app: a framework finds the input event" "input events: true" "$page"
 page=$(run --session "$kept" --do "click Clear" "$base/app/list.html")
 has "app: a click that fails in the page is told of" "script error" "$page"
 refused "app: a form with a required field empty is not sent" '"customer" is required' \

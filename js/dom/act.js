@@ -180,6 +180,42 @@ function requestSubmit(form, submitter) {
   if (!fire(form, 'submit', { submitter }).defaultPrevented) send(form, submitter);
 }
 
+// ---- handlers written into the HTML ---------------------------------------------------------------
+// A form's fields are its properties by their names, as old pages use them: form.user.value.
+export function named(form) {
+  for (const c of controls(form)) {
+    const name = c.getAttribute('name');
+    if (name && !(name in form)) Object.defineProperty(form, name, { configurable: true, get: () => c });
+  }
+  return form;
+}
+
+// onclick="save()" and its like, which linkedom keeps as text only. Each is compiled when its event first
+// reaches it, and again if it was changed, with the element, its form and the document in scope.
+const wired = new WeakMap();
+function wire(target, type, bubbles) {
+  const attribute = `on${type}`;
+  for (let e = target; e && e.nodeType === 1; e = bubbles ? e.parentNode : null) {
+    const code = e.getAttribute(attribute);
+    const old = wired.get(e)?.get(type);
+    if (code === null ? !old : old?.code === code) continue;
+    if (old) e.removeEventListener(type, old.run);
+    wired.get(e)?.delete(type);
+    if (code === null) continue;
+    const form = e.localName === 'form' ? e : formOf(e);
+    if (form) named(form);
+    try {
+      const body = new g.Function('event', `with (this.ownerDocument) with (this.form || {}) with (this) {\n${code}\n}`);
+      const run = function (event) {
+        try { if (body.call(this, event) === false) event.preventDefault(); } catch (error) { threw(type, error); }
+      };
+      e.addEventListener(type, run);
+      if (!wired.has(e)) wired.set(e, new Map());
+      wired.get(e).set(type, { code, run });
+    } catch (error) { threw(type, error); }
+  }
+}
+
 // ---- what a click does ----------------------------------------------------------------------------
 function follow(link) {
   const href = link.getAttribute('href').trim();
@@ -297,12 +333,13 @@ export function install(window, hooks) {
       for (const c of controls(this)) { typed.delete(c); chosen.delete(c); }
     };
   }
-  Object.defineProperty(g.document, 'forms', { configurable: true, get: () => all('form').map((f) => { for (const c of controls(f)) { const n = c.getAttribute('name'); if (n && !(n in f)) Object.defineProperty(f, n, { configurable: true, get: () => c }); } return f; }) });
+  Object.defineProperty(g.document, 'forms', { configurable: true, get: () => all('form').map(named) });
   Object.defineProperty(g.document, 'activeElement', { configurable: true, get: () => (focused && focused.isConnected ? focused : g.document.body) });
 
   const element = g.Element.prototype;
   const dispatch = element.dispatchEvent;
   Object.defineProperty(element, 'dispatchEvent', { configurable: true, writable: true, value(event) {
+    wire(this, event.type, event.bubbles);
     const act = event.type === 'click' ? activation(this) : null;
     let result = true;
     try { result = dispatch.call(this, event); } catch (e) { threw(event.type, e); }

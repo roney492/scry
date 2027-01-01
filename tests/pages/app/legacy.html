@@ -1,0 +1,19 @@
+<!doctype html>
+<html lang="en"><head><meta charset="utf-8"><title>Old style</title></head>
+<body onload="document.getElementById('state').textContent = 'loaded'">
+<h1>Old style</h1>
+<p id="state">loading</p>
+<p id="said"></p>
+<div onclick="say('row of ' + event.target.textContent)"><button type="button">Open row</button></div>
+<a href="edit.html" onclick="say('link'); return false">Stay here</a>
+<form action="saved" onsubmit="say('checked ' + this.who.value); return false">
+  <input name="who" aria-label="Who" onchange="say('changed ' + value)">
+  <button>Check</button>
+</form>
+<p id="input">input events: ?</p>
+<script>
+function say(text) { document.getElementById('said').textContent += text + '; '; }
+// As React asks. Where the answer is no, it falls back to what only an old Internet Explorer had.
+document.getElementById('input').textContent = 'input events: ' + ('oninput' in document);
+</script>
+</body></html>

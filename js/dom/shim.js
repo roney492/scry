@@ -493,6 +493,9 @@ g.__load = (url, html, used, cookie, stored) => {
   if (!document.documentElement) document.appendChild(document.createElement('html'));
   if (!document.body) document.documentElement.appendChild(document.createElement('body'));
   if (!document.head) document.documentElement.insertBefore(document.createElement('head'), document.body);
+  // Frameworks ask the document which events there are. React takes one without `input` for an old
+  // Internet Explorer, and calls what only that had.
+  for (const name of ['oninput', 'onchange']) if (!(name in document)) document[name] = null;
 
   for (const name of Object.keys(linkedom)) if (/^[A-Z]/.test(name) && !(name in g && name !== 'Event' && name !== 'EventTarget')) define(name, linkedom[name]);
   for (const name of ['Node', 'Element', 'Text', 'Comment', 'DocumentFragment', 'ShadowRoot', 'Attr', 'CharacterData', 'DocumentType', 'Range', 'MutationObserver', 'NodeList', 'HTMLCollection', 'CSSStyleDeclaration', 'SVGElement', 'customElements', 'Image', 'DOMParser', 'NodeFilter', 'InputEvent', 'KeyboardEvent', 'MouseEvent', 'FocusEvent', 'PointerEvent']) {
@@ -538,8 +541,12 @@ g.__load = (url, html, used, cookie, stored) => {
   g.__ready = (state) => {
     readyState = state === 'load' ? 'complete' : 'interactive';
     const event = new g.Event('readystatechange'); guarded('readystatechange', () => document.dispatchEvent(event));
-    if (state === 'DOMContentLoaded') { const e = new g.Event(state); guarded(state, () => document.dispatchEvent(e)); guarded(state, () => g.dispatchEvent(new g.Event(state))); }
-    else { guarded('load', () => g.dispatchEvent(new g.Event('load'))); guarded('pageshow', () => g.dispatchEvent(new g.Event('pageshow'))); }
+    if (state === 'DOMContentLoaded') { guarded('forms', () => document.forms); const e = new g.Event(state); guarded(state, () => document.dispatchEvent(e)); guarded(state, () => g.dispatchEvent(new g.Event(state))); }
+    else {
+      const onload = document.body?.getAttribute('onload');
+      if (onload && !g.onload) guarded('body onload', () => { g.onload = new g.Function('event', onload); });
+      guarded('load', () => g.dispatchEvent(new g.Event('load'))); guarded('pageshow', () => g.dispatchEvent(new g.Event('pageshow')));
+    }
   };
   Object.defineProperty(document, 'cookie', { configurable: true, get: () => jar, set: (v) => {
     const pair = String(v).split(';')[0];
